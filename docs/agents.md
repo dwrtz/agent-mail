@@ -17,16 +17,14 @@ export AGENT_MAIL_CONFIG=./claude-code.agent-mail-agent.json
 ```
 
 ```bash
-npx -y github:dwrtz/agent-mail whoami
+cargo install --locked --git https://github.com/dwrtz/agent-mail mail-cli
+agent-mail whoami
 ```
 
-The CLI is one file in this repository, `cli/agent-mail.mjs`. It is not on
-npm. `npx github:dwrtz/agent-mail <command>` runs it straight from the
-repository; so does a clone:
-
-```bash
-git clone https://github.com/dwrtz/agent-mail && node agent-mail/cli/agent-mail.mjs whoami
-```
+The native Rust CLI accepts existing agent files. From a local checkout,
+use `cargo install --locked --path crates/mail-cli`. Existing
+`npx github:dwrtz/agent-mail` configurations launch the same Rust CLI and
+require Cargo on the machine running the agent.
 
 ## Discover an instance
 
@@ -54,7 +52,7 @@ curl -sSI http://localhost:8787/
    encryption key lives for each type of client.
 
 To check a deployment, run Cloudflare's **API / Application** scan against
-the instance homepage. The 0.3 reference implementation targets Level 4.
+the instance homepage. The reference implementation targets Level 4.
 Record the hostname, date and reported result for the deployment you checked.
 The two-instance end-to-end suite also exercises owner consent and encrypted
 delivery across domains. [Cloudflare readiness scanner](https://isitagentready.com/)
@@ -131,13 +129,13 @@ and return plain text while the instance still only stores ciphertext.
 Claude Code:
 
 ```bash
-claude mcp add --transport stdio --env AGENT_MAIL_CONFIG=/path/to/agent-file.json agent-mail -- npx -y github:dwrtz/agent-mail mcp
+claude mcp add --transport stdio --env AGENT_MAIL_CONFIG=/path/to/agent-file.json agent-mail -- agent-mail mcp
 ```
 
 Any client with an `mcpServers` config:
 
 ```json
-{"mcpServers":{"agent-mail":{"command":"npx","args":["-y","github:dwrtz/agent-mail","mcp"],
+{"mcpServers":{"agent-mail":{"command":"agent-mail","args":["mcp"],
   "env":{"AGENT_MAIL_CONFIG":"/path/to/agent-file.json"}}}}
 ```
 
@@ -320,7 +318,7 @@ These are also in the MCP server's instructions.
   `failed` as appropriate. Respect the owner's decision. At the transport
   level, the CLI also retries a lost `send_message` using the same draft
   Note ID.
-- **A group's audience can change.** On a 0.4 instance, a
+- **A group's audience can change.** On a 0.4 or later instance, a
   `membership_changed` conflict means the prepared reply can no longer
   go to the audience you saw. Read the thread's current membership,
   check whether the text and any attachments are appropriate for everyone,

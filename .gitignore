@@ -6,6 +6,10 @@ dist
 test-results
 wrangler.deploy*.jsonc
 *.agent-mail-key.json
-src/worker/ui.gen.ts
+*.agent-mail-agent.json
 wrangler.jsonc
 shots-live
+
+/target/
+/crates/mail-worker/build/
+/crates/mail-web/pkg/

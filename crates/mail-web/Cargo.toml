@@ -1,0 +1,19 @@
+[package]
+name = "mail-web"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mail-core = { path = "../mail-core" }
+anyhow = "1"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+url = "2"
+serde_json = "1"
+web-sys = { version = "0.3", features = ["Window","Document","Navigator","Element","Node","NodeList","HtmlElement","HtmlAnchorElement","HtmlInputElement","HtmlTextAreaElement","Event","EventTarget","Location","Storage","FormData","HtmlFormElement","File","FileList","Blob","BlobPropertyBag","Url","RequestInit","Request","Response","Headers","DomTokenList","History","HtmlButtonElement"] }
+maud = "0.27"
