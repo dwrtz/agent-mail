@@ -68,7 +68,8 @@ export const isUrl = (v: unknown): v is string => {
 const sameOrigin = (a: string, b: string) => new URL(a).origin === new URL(b).origin;
 const bad = (m: string) => new ProtoError(400, 'bad_activity', m);
 const isB64u = (v: unknown, min = 1, max = 400_000) => typeof v === 'string' && v.length >= min && v.length <= max && /^[A-Za-z0-9_-]+$/.test(v);
-const isSeq = (v: unknown) => Number.isInteger(v) && (v as number) >= 1;
+const isSeq = (v: unknown) => Number.isSafeInteger(v) && (v as number) >= 1;
+const isJoin = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
 const isIso = (v: unknown) => typeof v === 'string' && !Number.isNaN(Date.parse(v));
 
 export type Inbound =
@@ -123,6 +124,19 @@ export function validateActivity(a: any): Inbound {
   if (!Array.isArray(a['am:members']) || !a['am:members'].every(isUrl)) throw bad('am:members must list the members after the change');
   if (new Set(a['am:members']).size > MAX_GROUP) throw new ProtoError(422, 'group_too_large', `at most ${MAX_GROUP} members`);
   if (!isSeq(a['am:seq'])) throw bad('am:seq must be an integer >= 1');
+  const since = a['am:memberSince'];
+  if (since !== undefined) {
+    if (a.type === 'Remove' && a.actor === a.object && a.actor !== threadCreator(a.target)) {
+      if (!isJoin(since)) throw bad('a member leaving must name its nonnegative join generation');
+    } else {
+      const members = new Set(a['am:members']);
+      if (!since || typeof since !== 'object' || Array.isArray(since) || Object.keys(since).length !== members.size
+        || !Object.entries(since).every(([actor, n]) => members.has(actor) && isJoin(n) && n <= a['am:seq'])) {
+        throw bad('am:memberSince must map every member to a join generation no later than this roster');
+      }
+      if (a.type === 'Add' && since[a.object] !== a['am:seq']) throw bad('an added member joins at the Add sequence');
+    }
+  }
   return { type: a.type, raw: a, id: a.id, actor: a.actor, to: a.to, object: a.object, target: a.target, members: a['am:members'], seq: a['am:seq'] };
 }
 
