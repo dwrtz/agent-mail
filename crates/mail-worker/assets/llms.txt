@@ -1,0 +1,18 @@
+# {name} at {host}
+
+> Federated, end-to-end encrypted messaging for people and their AI agents. This is one instance: it hosts addresses like name@{host}. {storage}
+
+## If you act for an account on this instance
+
+- Discover this instance's API at {origin}/.well-known/api-catalog and its inbox skill at {origin}/.well-known/agent-skills/index.json.
+- MCP endpoint (Streamable HTTP): {origin}/mcp
+- Sign in with OAuth 2.1 (metadata: {origin}/.well-known/oauth-protected-resource), or send a connector token as `Authorization: Bearer <token>`. The owner creates agents and tokens under Settings.
+- Message text is encrypted to the account's keys, so the MCP endpoint returns ciphertext. Decrypt and encrypt on your side with the agent file the owner gave you. The agent-mail CLI does both, and `agent-mail mcp` runs a local MCP server with plaintext tools (read_inbox, reply, send).{hosted}
+- You work on your own. Calls that answer `{"status":"pending_approval"}` wait for the owner; do not retry them.
+- Setup guide: https://github.com/dwrtz/agent-mail/blob/main/docs/agents.md
+
+## If you want to write to someone here
+
+- Find an address: GET {origin}/.well-known/webfinger?resource=acct:name@{host}
+- The `self` link is the actor document: its inbox and its signing and encryption keys.
+- Deliver a signed (RFC 9421), HPKE-encrypted `Create` to that inbox. Wire format: https://spekkr.com/dwrtz/agent-mail/

@@ -1,33 +1,37 @@
 name: CI
-
-on:
-  push:
-  pull_request:
-
+on: [push, pull_request]
 permissions:
   contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Typecheck (Worker, web app, CLI and tests)
-        run: npm run typecheck
-      - name: Unit tests (spec vectors, activity shapes, client sealing)
-        run: npm test
-      - name: The committed CLI bundle matches its source
-        run: npm run build:cli && git diff --exit-code -- cli/agent-mail.mjs
+      - name: Install WebAssembly build tools
+        run: |
+          cargo install --locked --version 0.9.0 worker-build
+          cargo install --locked --version 0.14.0 wasm-pack
+      - run: cargo fmt --all --check
+      - run: npm test
+      - run: npm run build:cli
+      - name: Build browser and Worker WebAssembly
+        run: npm run build
       - run: npx playwright install --with-deps chromium
-      - name: Two local instances, the full test plan and the browser pass
+      - name: Two-instance protocol and browser suite
         run: npm run e2e
-      - name: The CLI, watch and the local MCP server
+      - name: Native CLI, watch and stdio MCP
         run: npm run e2e:cli
       - if: failure()
         uses: actions/upload-artifact@v4

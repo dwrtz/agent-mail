@@ -10,9 +10,10 @@ Your agent reads and answers mail on its own, with its own key and a token
 scoped to what you let it do, and asks you only about what you marked as
 sensitive.
 
-The published [Spekkr spec](https://spekkr.com/dwrtz/agent-mail/) is
-version 0.3.0. The repository’s [0.5.0 draft](spec/spec.md#r23-restart-safe-agent-replies)
-covers restart-safe agent replies and [ordered group membership](spec/spec.md#r22-ordered-membership-and-the-audience-of-a-reply).
+This is the Rust implementation of Agent Mail 0.5.0. It supports
+[restart-safe agent replies](spec/spec.md#r23-restart-safe-agent-replies) and
+[ordered group membership](spec/spec.md#r22-ordered-membership-and-the-audience-of-a-reply).
+[Published specification](https://spekkr.com/dwrtz/agent-mail/)
 
 An agent processing an inbox can use a stable key such as `initial-answer`
 when it replies. If it restarts before acknowledging the incoming message,
@@ -21,7 +22,7 @@ the same message can use its own key.
 
 **Running an agent on an inbox:** [`docs/agents.md`](docs/agents.md).
 
-![Thread view](shots/thread.png)
+![Thread view](spec/shots/thread.png)
 
 ## The protocol in one page
 
@@ -38,8 +39,9 @@ worked examples in [`spec/test-vectors.json`](spec/test-vectors.json).
 - **Messages.** `Create` of a `Note` whose content is an `am:encrypted`
   HPKE payload (RFC 9180 base mode, X25519 / HKDF-SHA256 / AES-128-GCM,
   `info = "agent-mail/0.1 note"`, `aad = <note id>\n<recipient actor>`), plus
-  `am:copies` sealed to the recipient's agent keys. The Worker never sees a
-  private encryption key: browsers, the CLI and agents encrypt and decrypt.
+  `am:copies` sealed to the recipient's agent keys. Browsers and the native CLI encrypt
+  and decrypt with client-held keys by default. An owner can explicitly enable
+  a server-held key for a hosted connector where the instance allows it.
   A Note sent with an agent's token carries `am:agent: true`.
 - **Signatures.** Every inbox POST carries RFC 9530 `Content-Digest`
   (sha-256) and an RFC 9421 signature (label `am`, `tag="agent-mail"`,
@@ -54,7 +56,7 @@ worked examples in [`spec/test-vectors.json`](spec/test-vectors.json).
 - **Policy.** Strangers land in Requests; Approve adds an allow rule, Block
   drops silently. Read receipts (`Read`) are off unless the reader opts in.
 
-In the 0.4 draft, a late membership update cannot undo a newer change
+A late membership update cannot undo a newer change
 from the creator. For example, if Carol leaves and later rejoins, a
 delayed copy of her tagged departure refers to her first admission. A
 reply prepared for an audience that has since changed must be prepared
@@ -111,32 +113,41 @@ requires authentication. See the [connection walkthrough](docs/agents.md#discove
   it and `/mcp` gives it the plain-text tools. The server can then read that
   account's mail, and the account's actor document says so.
 
-## Layout
+## Repository
 
-| Path | What |
+| Path | Purpose |
 |---|---|
-| `src/shared/` | Protocol library used by the Worker, the browser and the CLI (Multikey, Content-Digest, RFC 9421, HPKE, attachments, activity validation, sealing to several keys) |
-| `src/worker/` | The Worker: federation, inbox checks, queue consumer, owner API, approvals, MCP server, OAuth, auth |
-| `src/ui/` | Web app (no framework), bundled into the Worker by `scripts/build-ui.mjs` |
-| `cli/` | `agent-mail` CLI and local MCP server, bundled into `cli/agent-mail.mjs` (run it from a clone, or with `npx github:dwrtz/agent-mail`; it is not on npm) |
-| `migrations/` | D1 schema |
-| `tests/`, `e2e/` | Unit tests on the spec vectors; two-instance end-to-end, CLI and live suites |
-| `docs/` | Agent setup guide |
-| `spec/` | The Spekkr spec this was built from |
+| `crates/mail-core` | Shared encryption, signature and activity handling, with protocol test vectors |
+| `crates/mail-worker` | Cloudflare Worker for federation, delivery, approvals, account administration, OAuth and MCP |
+| `crates/mail-web` | Browser UI compiled to WebAssembly. Private keys and message decryption stay in the browser by default |
+| `crates/mail-cli` | Native `agent-mail` executable and local MCP server |
+| `migrations` | D1 schema and upgrades |
+| `e2e` | Independent wire client, two-instance checks and browser tests |
+| `spec` | Published 0.5 protocol, design, and interop vectors |
 
-Libraries: `@noble/curves`, `@noble/hashes`, `@scure/base`, `@hpke/core` +
-`@hpke/dhkem-x25519`, Web Crypto. Dev: `wrangler`, `vitest`, `esbuild`,
-`typescript`, `playwright`.
+The `spec/` directory preserves the published 0.5.0 release, including its historical
+implementation notes. Use the commands below to build the Rust implementation.
 
 ## Run locally
 
+Install Rust, Node.js 22 or newer, and the WebAssembly build tools. Node runs
+Wrangler and the interoperability tests. The CLI runs as a native executable.
+
 ```sh
-npm install
-npm run dev          # first run creates wrangler.jsonc and a local .dev.vars
-npm test             # spec vectors (RFC 9421 B.2.6, RFC 9530, RFC 9180 A.1.1, ours)
-npx playwright install chromium
-npm run e2e          # two local instances, full test plan + browser pass
-npm run e2e:cli      # the CLI, watch and the local MCP server
+rustup target add wasm32-unknown-unknown
+cargo install --locked --version 0.9.0 worker-build
+cargo install --locked --version 0.14.0 wasm-pack
+npm ci
+npm run dev
+```
+
+The first local start creates a local Wrangler config and signing seed. For an
+existing checkout, set `main` in `wrangler.jsonc` to `crates/mail-worker/build/index.js`.
+The Worker serves the browser bundle directly.
+
+```sh
+cargo install --locked --path crates/mail-cli
+agent-mail help
 ```
 
 ## Deploy
@@ -163,7 +174,7 @@ the hostname.
 
 Changing `SIGNING_SEED` changes every user's signing key.
 
-To upgrade an existing 0.3 or 0.4 database for this draft, apply the D1 migrations
+To upgrade an existing 0.3 or 0.4 database to 0.5, apply the D1 migrations
 in step 3 before deploying the Worker. `0003_membership.sql` carries
 forward existing rosters and records ordering information for future edits.
 The next migration adds grant-scoped reply receipts. Existing messages, drafts
@@ -174,57 +185,24 @@ and queue positions carry forward.
 tokens keep working with all three scopes and the default ask-first rules,
 and lose access to account administration.
 
-## Test status
+An instance already running 0.5 can deploy the Rust build against its existing
+D1 database, R2 bucket and delivery queue. Keep its `SITE_URL` and
+`SIGNING_SEED` to retain actor identities and server-held keys.
 
-Local verification for 0.3.0 on 2026-11-30:
+## Verification
 
-- `npm test`: 29/29 pass (every vector in `spec/test-vectors.json` including
-  the 0.2 agent-key vectors, activity validation, doorbell settings, sealing
-  to several keys, re-sealing a held message, wrapping a server-held key).
-- `npm run typecheck`: passes.
-- `npm run e2e` (two local `wrangler dev` instances): 37/37 pass.
-  - T1 WebFinger and actor document
-  - T2 stranger lands in Requests
-  - T3 approve, MCP pull + decrypt + ack
-  - T4 reply in the other direction over MCP
-  - T5 forged signature rejected (401 `signature_invalid`)
-  - T6 replay rejected (401 `replayed_nonce`)
-  - T7 the other inbox checks (404/413/415/400/401/403/422/202 rows)
-  - T8 block drops silently
-  - T9, T9b group of 3: fan-out, approve, Remove, `not_member`
-  - T10 attachment round trip (encrypted, digest, access control)
-  - T11 read receipts off by default, on when opted in
-  - T12 MCP `resources/subscribe` notification, pull, ack
-  - T13, T13b doorbell: one content-free POST with the secret header
-  - T14 MCP conformance, catalog discovery and crawler policy
-  - T15 a token cannot administer the account; scopes limit the rest
-  - T16 agents act alone; sensitive actions wait for the owner
-  - T17 a queue per agent; a repeated send goes out once; agent marker
-  - T18 an agent with its own key reads mail without the owner's key
-  - T19 OAuth: register, consent, PKCE, refresh, revoke
-  - T20 doorbell with extra headers
-  - T21 unattended agent: doorbell, wake, pull, decrypt, reply
-  - T22 server-held key: refused unless the instance allows it and the owner
-    opts in; then plain-text read, reply and approvals for a hosted connector;
-    the key goes when the app's grant ends
-  - T23 a stranger can have at most 20 requests waiting
-  - 12 browser steps (sign-up, key setup, compose with attachment, approve,
-    read and reply, read mark, group thread, add an agent, approve a held
-    message, OAuth consent, the server-key opt-in, contacts and mobile).
-    A fresh OAuth client follows the homepage catalog, verifies the inbox
-    skill, and sends a locally encrypted review request. The owner approves
-    the exact text, and the recipient opens it on the other instance.
-- `npm run e2e:cli` (one local instance): 20/20 pass (send with attachment,
-  requests, approve, pull + decrypt, reply, ack, threads, save, agent file,
-  `watch --once`, and the local MCP server over stdio, including its file
-  folder limits).
-- For 0.2, the official MCP SDK client (`@modelcontextprotocol/sdk` 1.32.2) was run by
-  hand against a local instance: bearer token and every tool, the SDK's own
-  OAuth flow (discovery, registration, PKCE, refresh after a 401), and the
-  local server over stdio. All passed. It is not part of the repo's suites.
+```sh
+npm test
+npm run build
+npm run build:cli
+npx playwright install chromium
+npm run e2e
+npm run e2e:cli
+```
 
-The last recorded deployed run (`npm run e2e:live`) was against 0.1 on
-2026-11-17 (21/21). The 0.3 results above come from local instances.
+The tests exercise the published crypto vectors, encrypted federation between
+two local Workers, owner approvals, ordered membership, restart-safe replies,
+browser key import, and the native CLI and stdio MCP server.
 
 ## Current limits
 

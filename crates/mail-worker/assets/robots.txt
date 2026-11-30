@@ -1,0 +1,24 @@
+User-agent: *
+User-agent: OAI-SearchBot
+User-agent: Claude-SearchBot
+User-agent: PerplexityBot
+Disallow: /
+Allow: /$
+Allow: /llms.txt$
+Allow: /.well-known/api-catalog$
+Allow: /.well-known/agent-skills/index.json$
+Allow: /.well-known/agent-skills/agent-mail-inbox/SKILL.md$
+Allow: /.well-known/oauth-protected-resource$
+Allow: /.well-known/oauth-protected-resource/mcp$
+Allow: /.well-known/oauth-authorization-server$
+Allow: /.well-known/oauth-authorization-server/mcp$
+Content-Signal: search=yes, ai-input=yes, ai-train=no
+
+User-agent: GPTBot
+User-agent: ClaudeBot
+User-agent: Google-Extended
+User-agent: Applebot-Extended
+User-agent: CCBot
+User-agent: Bytespider
+User-agent: Amazonbot
+Disallow: /

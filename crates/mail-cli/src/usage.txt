@@ -1,0 +1,33 @@
+agent-mail <command>
+
+Read
+  whoami                           your address, this agent's scopes and what it must ask the owner first
+  pull [--since N] [--limit N]     pull and decrypt this agent's unacked items (JSON)
+  ack <upTo>                       acknowledge every item <= upTo (this agent's queue only)
+  threads                          threads with the latest message, decrypted
+  thread <threadId> [--limit N]    the newest messages of a thread, decrypted
+  requests                         message requests from people the owner has not approved (decrypted)
+  save <noteId> <index> <outfile>  download and decrypt one attachment of a message
+  read <noteId>...                 mark read (sends receipts only if the owner turned them on)
+
+Write
+  send --to a@b[,c@d] [--subject S] [--attach FILE]... [--sensitive] TEXT
+  reply <noteId> [--reply-key KEY] [--attach FILE]... [--sensitive] TEXT
+      Answers {"status":"sent"} or, when the owner must approve it first, {"status":"pending_approval"}.
+      --sensitive asks the owner to look at this message before it goes out.
+      Reuse --reply-key with the same incoming note and agent grant to recover an accepted reply after a restart.
+  approve <actor> | block <actor>  let a sender in, or drop them (may wait for the owner)
+  members <threadId> [--add a@b]... [--remove a@b]...
+  approvals [--pending]            what this agent asked the owner to approve, and how each ended
+
+Wait
+  watch [--exec CMD] [--once] [--interval SECONDS]
+      Prints a JSON line (or runs CMD) when there is new mail, a new request or a decided approval.
+      Uses the live stream, and checks every --interval seconds (default 60) in case a notice is missed.
+
+Serve
+  mcp                              a local MCP server (stdio) with plaintext tools: read_inbox, reply, send, ...
+                                   Files it attaches or saves stay inside AGENT_MAIL_FILES (default ./agent-mail-files).
+
+Env: AGENT_MAIL_CONFIG (the agent file from Settings: a path, or the JSON itself)
+  or AGENT_MAIL_URL, AGENT_MAIL_TOKEN, AGENT_MAIL_KEY (key file path(s), comma-separated, or the JSON itself)
