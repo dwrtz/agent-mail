@@ -639,7 +639,7 @@ async fn webfinger(app: &App, req: &Request) -> Result<Response> {
     let name = string(&row, "handle");
     let actor = app.actor(name);
     document(
-        &json!({"subject":format!("acct:{name}@{}",app.host()),"aliases":[actor],"links":[{"rel":"self","type":"application/activity+json","href":actor}]}),
+        &core::webfinger_jrd(name, &app.host(), &actor),
         200,
         "application/jrd+json",
         true,

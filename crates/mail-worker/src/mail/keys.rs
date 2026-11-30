@@ -104,14 +104,16 @@ pub async fn build_actor(app: &App, user: &Value) -> Result<Value> {
         let pk = core::unb64url(super::string(row, "public_key"))?;
         enc.push(json!({"id":kid,"type":"Multikey","controller":actor,"publicKeyMultibase":core::multikey_encode("x25519",&pk)?}));
     }
-    let mut doc = json!({"@context":["https://www.w3.org/ns/activitystreams","https://w3id.org/security/multikey/v1",{"am":"https://spekkr.com/dwrtz/agent-mail/ns#","keyAgreement":{"@id":"https://w3id.org/security#keyAgreementMethod","@type":"@id"}}],
-        "id":actor,"type":"Person","preferredUsername":handle,"name":user["name"],"inbox":format!("{actor}/inbox"),"outbox":format!("{actor}/outbox"),
-        "assertionMethod":[signer],"keyAgreement":enc,"am:protocol":"agent-mail/0.1","am:readReceipts":user["read_receipts"]==1});
-    if !also.is_empty() {
-        doc["am:alsoEncryptTo"] = json!(also)
-    }
-    if !hosted.is_empty() {
-        doc["am:serverKeys"] = json!(hosted)
-    }
-    Ok(doc)
+    Ok(core::actor_document(
+        &actor,
+        handle,
+        super::string(user, "name"),
+        user["read_receipts"] == 1,
+        core::ActorKeys {
+            signing: &[signer],
+            encryption: &enc,
+            also_encrypt_to: &also,
+            server_keys: &hosted,
+        },
+    ))
 }
