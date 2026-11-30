@@ -1,6 +1,6 @@
 // The two-instance test plan (R4-R13). Used by e2e.ts (local) and live.ts (deployed instances).
 import { Account, Probe, send, waitFor } from './lib';
-import { encryptAndSend, decryptActivity, decryptAttachment } from '../src/shared/client';
+import { encryptAndSend, decryptActivity, decryptAttachment, resealHeld } from '../src/shared/client';
 import { b64, sha256, te, randomBytes } from '../src/shared/enc';
 import { signRequest } from '../src/shared/httpsig';
 import { ACTIVITY_CONTEXT } from '../src/shared/activity';
@@ -202,6 +202,70 @@ export async function runSuite(c: Ctx): Promise<Result[]> {
     await B.api(`/api/rules?subject=${encodeURIComponent(probe.actor)}`, { method: 'DELETE' });
     assert(r.status === 403 && r.body.error === 'not_member', `got ${r.status} ${r.body?.error}`);
     return 'membership lists updated on every member; non-member Create -> 403 not_member';
+  });
+
+  await t('T9c', 'A roster change invalidates prepared and held drafts before encryption recipients are reused', async () => {
+    const creatorChange = (action: 'add' | 'remove') => A.api('/api/threads/members', { body: { uri: gUri, [action]: [C.actor] } });
+    const rosterAtB = async () => (await B.api('/api/threads')).find((item: any) => item.uri === gUri).members as string[];
+    await creatorChange('add');
+    await waitFor('B sees C rejoin', async () => (await rosterAtB()).includes(C.actor));
+
+    // Cover a prepared send, an unopened approval, and an approval already open in the browser.
+    const pendingSend = await encryptAndSend({ ...B.apiTransport(), send: async body => body },
+      { threadId: gUri }, { text: 'Agenda for the current members.' });
+    const held = await encryptAndSend(B.mcpTransport(), { threadId: gUri }, { text: 'Review with the current members.', sensitive: true });
+    const opened = await encryptAndSend(B.mcpTransport(), { threadId: gUri }, { text: 'Already open for review.', sensitive: true });
+    assert(held.status === 'pending_approval' && opened.status === 'pending_approval', 'the reviews should wait for the owner');
+    const approval = (await B.api('/api/approvals?status=pending')).items.find((item: any) => item.id === opened.approvalId);
+    const keys = await B.api(`/api/approvals/${opened.approvalId}/prepare`, { body: {} });
+    const reviewed = await resealHeld(B.keys, approval.activity, keys);
+
+    await creatorChange('remove');
+    await waitFor('B sees C leave again', async () => !(await rosterAtB()).includes(C.actor));
+    const stale = await B.api(`/users/${B.me.handle}/outbox`, { body: pendingSend, expect: 409 });
+    assert(stale.error === 'membership_changed', 'the original prepared send should require a fresh roster');
+    const refresh = await B.api(`/api/approvals/${held.approvalId}/prepare`, { body: {}, expect: 409 });
+    assert(refresh.error === 'membership_changed', 'the old approval should require a fresh review');
+    const failed = (await B.mcp.tool('list_approvals')).items.find((item: any) => item.id === held.approvalId);
+    assert(failed?.status === 'failed' && failed.result.error === 'membership_changed', 'the agent should see why its review failed');
+    const decision = await B.api(`/api/approvals/${opened.approvalId}/approve`, { body: { payloads: reviewed.payloads, selfPayload: reviewed.selfPayload } });
+    assert(decision.status === 'failed' && decision.result.error === 'membership_changed', 'a review already open must respect the changed membership');
+    const history = await thread(B, gUri);
+    assert(!history.some((item: any) => [pendingSend.noteId, held.noteId, opened.noteId].includes(item.activity.object?.id)), 'stale drafts must not enter sent history');
+
+    const fresh = await encryptAndSend(B.mcpTransport(), { threadId: gUri }, { text: 'Agenda for the remaining members.' });
+    const outgoing = await waitFor('fresh B to A delivery', () => delivered(B, gUri, fresh.noteId, 1));
+    assert(outgoing.deliveries.length === 1 && outgoing.deliveries[0].target === A.actor, 'B should encrypt and deliver only to A');
+    const received = (await thread(A, gUri)).find((item: any) => item.activity.object?.id === fresh.noteId);
+    assert(received && (await decryptActivity(A.keys, received.activity)).content === 'Agenda for the remaining members.', 'A should open the fresh reply');
+    return 'old drafts invalidated, fresh encrypted reply delivered to the remaining peer';
+  });
+
+  await t('T9d', 'Concurrent creator edits produce ordered snapshots; a committed send keeps its result', async () => {
+    // A and B are the current members. Race two distinct edits from A's normal owner API.
+    const alreadySent = await encryptAndSend({ ...A.apiTransport(), send: async body => body },
+      { threadId: gUri }, { text: 'Sent before the group changed.' });
+    const first = await A.apiTransport().send(alreadySent);
+    await waitFor('committed send', () => delivered(A, gUri, first.noteId, 1));
+    await Promise.all([
+      A.api('/api/threads/members', { body: { uri: gUri, add: [C.actor] } }),
+      A.api('/api/threads/members', { body: { uri: gUri, remove: [B.actor] } }),
+    ]);
+    const latest = (await thread(A, gUri)).map((item: any) => item.activity)
+      .filter((a: any) => a.type === 'Add' || a.type === 'Remove')
+      .sort((a: any, b: any) => a['am:seq'] - b['am:seq']).slice(-2);
+    const expected = new Set([A.actor, B.actor]);
+    assert(latest.length === 2 && latest[0]['am:seq'] < latest[1]['am:seq'], 'the two edits should have distinct sequence numbers');
+    for (const activity of latest) {
+      if (activity.type === 'Add') expected.add(activity.object);
+      else expected.delete(activity.object);
+      assert(JSON.stringify([...expected].sort()) === JSON.stringify([...activity['am:members']].sort()), 'each emitted snapshot must include all preceding edits');
+    }
+    assert(expected.size === 2 && expected.has(A.actor) && expected.has(C.actor), 'final snapshot should contain A and C');
+    const again = await A.apiTransport().send(alreadySent);
+    assert(again.duplicate === true && again.noteId === first.noteId, 'an already-committed send must retain its original result');
+    const stored = await delivered(A, gUri, first.noteId, 1);
+    assert(stored.deliveries.length === 1 && stored.deliveries[0].target === B.actor, 'repeating the send must preserve its original delivery');
   });
 
   await t('T10', 'Attachment round trip (R2, encrypted, digest)', async () => {

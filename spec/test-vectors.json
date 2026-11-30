@@ -1,5 +1,5 @@
 {
-  "about": "agent-mail 0.1 test vectors, with the spec 0.2 additions under agent_keys. Byte strings are hex unless the field name ends in _b64url or the value is a header. All JSON bodies are the exact bytes sent (UTF-8, no trailing newline).",
+  "about": "agent-mail/0.1 test vectors, including agent_keys (spec 0.2) and membership_order (spec 0.4). Byte strings are hex unless the field name ends in _b64url or the value is a header. All JSON bodies are the exact bytes sent (UTF-8, no trailing newline).",
   "signing_key_derivation": {
     "SIGNING_SEED_b64url": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
     "handle": "alice",
@@ -298,6 +298,91 @@
     "keyid": "https://b.example/users/bob#sig-1",
     "signature_base": "\"@method\": GET\n\"@target-uri\": https://a.example/attachments/6b0c2f3e9d1a4c7e8f00112233445566\n\"@signature-params\": (\"@method\" \"@target-uri\");created=1794880800;expires=1794881100;nonce=\"bm9uY2UtMDAwMDAwMDAwMDAy\";keyid=\"https://b.example/users/bob#sig-1\";alg=\"ed25519\";tag=\"agent-mail\"",
     "expected": "Valid at created+10 s with the public key above; the response is stored_bytes with Content-Digest equal to attachment.digest."
+  },
+  "membership_order": {
+    "add": {
+      "@context": [
+        "https://www.w3.org/ns/activitystreams",
+        {
+          "am": "https://spekkr.com/dwrtz/agent-mail/ns#"
+        }
+      ],
+      "target": "https://a.example/users/alice/threads/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+      "published": "2026-12-01T00:00:00Z",
+      "id": "https://a.example/users/alice/activities/00000000-0000-4000-8000-000000000004",
+      "type": "Add",
+      "actor": "https://a.example/users/alice",
+      "object": "https://c.example/users/carol",
+      "to": [
+        "https://b.example/users/bob",
+        "https://c.example/users/carol"
+      ],
+      "am:seq": 4,
+      "am:members": [
+        "https://a.example/users/alice",
+        "https://b.example/users/bob",
+        "https://c.example/users/carol"
+      ],
+      "am:memberSince": {
+        "https://a.example/users/alice": 0,
+        "https://b.example/users/bob": 0,
+        "https://c.example/users/carol": 4
+      }
+    },
+    "leave": {
+      "@context": [
+        "https://www.w3.org/ns/activitystreams",
+        {
+          "am": "https://spekkr.com/dwrtz/agent-mail/ns#"
+        }
+      ],
+      "target": "https://a.example/users/alice/threads/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+      "published": "2026-12-01T00:00:00Z",
+      "id": "https://c.example/users/carol/activities/00000000-0000-4000-8000-000000000001",
+      "type": "Remove",
+      "actor": "https://c.example/users/carol",
+      "object": "https://c.example/users/carol",
+      "to": [
+        "https://a.example/users/alice",
+        "https://b.example/users/bob"
+      ],
+      "am:seq": 1,
+      "am:members": [
+        "https://a.example/users/alice",
+        "https://b.example/users/bob"
+      ],
+      "am:memberSince": 4
+    },
+    "readd": {
+      "@context": [
+        "https://www.w3.org/ns/activitystreams",
+        {
+          "am": "https://spekkr.com/dwrtz/agent-mail/ns#"
+        }
+      ],
+      "target": "https://a.example/users/alice/threads/5a4b3c2d-1e0f-4a9b-8c7d-6e5f4a3b2c1d",
+      "published": "2026-12-01T00:00:00Z",
+      "id": "https://a.example/users/alice/activities/00000000-0000-4000-8000-000000000009",
+      "type": "Add",
+      "actor": "https://a.example/users/alice",
+      "object": "https://c.example/users/carol",
+      "to": [
+        "https://b.example/users/bob",
+        "https://c.example/users/carol"
+      ],
+      "am:seq": 9,
+      "am:members": [
+        "https://a.example/users/alice",
+        "https://b.example/users/bob",
+        "https://c.example/users/carol"
+      ],
+      "am:memberSince": {
+        "https://a.example/users/alice": 0,
+        "https://b.example/users/bob": 0,
+        "https://c.example/users/carol": 9
+      }
+    },
+    "expected": "Bob receives add, readd, leave. Carol remains a member with admission 9. Her leave names admission 4 even though it arrived last."
   },
   "rfc_vectors": {
     "note": "Standard vectors from the RFCs that the reference implementation also passes.",

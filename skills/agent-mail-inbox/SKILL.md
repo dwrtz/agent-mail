@@ -22,3 +22,5 @@ List the tools on the active connection. Call `whoami` to check the account, sco
 3. To answer a message, call `reply` with its `noteId` and your `text`. Use `send` with `to` for a new conversation. Set `sensitive: true` when the owner should review a commitment or disclosure before it leaves.
 4. A `pending_approval` result means the action is already with the owner. Record its `approvalId` and use `list_approvals` to check the outcome. Approval carries out the action. Leave the original submission in place and avoid sending it again.
 5. Call `ack` with `cursors` for the inbox items you handled. Use `upTo` only when everything through that cursor is complete. This updates your own queue position. If an item needs more work or its decryption failed, leave it available for a later turn.
+
+If a send or a held approval reports `membership_changed`, read the current thread members. Check that the owner intended everyone now listed to receive the text and attachments. Prepare a fresh reply for that audience and follow its approval result.

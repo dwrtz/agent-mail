@@ -1,11 +1,14 @@
 // Discovery, actor fetching, the inbox (R4, R6-R9, R11) and signed attachment GETs (R10).
 import { Env, HttpError, json, nowIso, isoIn, origin, host, actorUrl, userByHandle, UserRow, parseJson } from './env';
 import { buildActor, signingKey } from './keys';
-import { webfingerJrd, validateActivity, isUrl, ProtoError, MAX_INBOX_BODY, threadCreator, Inbound, MAX_GROUP, MAX_CLIENT_KEYS } from '../shared/activity';
+import { webfingerJrd, validateActivity, isUrl, ProtoError, MAX_INBOX_BODY, threadCreator, Inbound, MAX_CLIENT_KEYS } from '../shared/activity';
 import { verifyRequest, SigError, POST_COMPONENTS, GET_COMPONENTS, signRequest } from '../shared/httpsig';
 import { digestMatches, contentDigest } from '../shared/digest';
 import { multikeyDecode, te } from '../shared/enc';
-import { onQueued, decide, MAX_REQUESTS_PER_SENDER } from './inboxq';
+import { doorbell, decide, MAX_REQUESTS_PER_SENDER } from './inboxq';
+import { getThread, recordRoster } from './membership';
+import { membershipGuard, isMembershipConflict } from './membership-guard';
+export { getThread } from './membership';
 
 type Handler = (req: Request, env: Env, ctx: ExecutionContext) => Promise<Response>;
 let selfHandler: Handler | null = null;
@@ -193,16 +196,7 @@ export async function inbox(req: Request, env: Env, ctx: ExecutionContext, handl
   return json({ status }, 202);
 }
 
-interface ThreadRow { id: number; uri: string; creator: string | null; members: string }
-
-export async function getThread(env: Env, userId: number, uri: string): Promise<(ThreadRow & { list: string[] }) | null> {
-  const t = await env.DB.prepare('SELECT id, uri, creator, members FROM threads WHERE user_id = ? AND uri = ?').bind(userId, uri).first<ThreadRow>();
-  return t ? { ...t, list: parseJson<string[]>(t.members, []) } : null;
-}
-
-async function receive(env: Env, ctx: ExecutionContext, user: UserRow, act: Inbound): Promise<'accepted' | 'duplicate'> {
-  const me = actorUrl(env, user.handle);
-  const now = nowIso();
+export async function receive(env: Env, ctx: ExecutionContext, user: UserRow, act: Inbound): Promise<'accepted' | 'duplicate'> {
   if (act.type === 'Read') {
     const m = await env.DB.prepare("SELECT id, read_by, activity FROM messages WHERE user_id = ? AND direction = 'out' AND note_id = ?").bind(user.id, act.object).first<{ id: number; read_by: string; activity: string }>();
     if (m) {
@@ -214,22 +208,38 @@ async function receive(env: Env, ctx: ExecutionContext, user: UserRow, act: Inbo
     }
     return 'accepted';
   }
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try { return await receiveThreadActivity(env, ctx, user, act); }
+    catch (error) { if (!isMembershipConflict(error)) throw error; }
+  }
+  throw new HttpError(503, 'membership_busy', 'thread state is changing; retry delivery');
+}
+
+async function receiveThreadActivity(env: Env, ctx: ExecutionContext, user: UserRow, act: Exclude<Inbound, { type: 'Read' }>): Promise<'accepted' | 'duplicate'> {
+  const now = nowIso();
+  const db = env.DB;
   const threadUri = act.type === 'Create' ? act.note.context : act.target;
   const thread = await getThread(env, user.id, threadUri);
   const creator = thread?.creator ?? threadCreator(threadUri);
-  // 15: thread rules
+  // An authenticated membership redelivery has already passed the thread
+  // checks. Its sender might since have left.
+  const seen = "SELECT actor, type FROM messages WHERE user_id = ? AND direction = 'in' AND activity_id = ?";
+  const prior = await db.prepare(seen).bind(user.id, act.id).first<{ actor: string; type: string }>();
+  if (act.type !== 'Create' && prior?.actor === act.actor && prior.type === act.type) return 'duplicate';
   if (act.type === 'Create') {
     if (thread && !thread.list.includes(act.actor)) throw new HttpError(403, 'not_member', 'you are not a member of this thread');
   } else {
     const selfLeave = act.type === 'Remove' && act.object === act.actor;
     if (!selfLeave && act.actor !== creator) throw new HttpError(403, 'not_thread_owner', 'only the thread creator may change members');
-    if (thread && !thread.list.includes(act.actor)) throw new HttpError(403, 'not_member', 'you are not a member of this thread');
+    // A provisional roster learned from an ordinary Note cannot disqualify
+    // the creator from supplying the first authoritative snapshot.
+    if (thread && thread.membership_seq > 0 && act.actor === creator && act.seq > thread.membership_seq && !thread.list.includes(act.actor)) {
+      throw new HttpError(403, 'not_member', 'you are not a member of this thread');
+    }
     if (act.type === 'Add' && !act.members.includes(act.object)) throw new ProtoErrorHttp('am:members must include the added member');
     if (act.type === 'Remove' && act.members.includes(act.object)) throw new ProtoErrorHttp('am:members must not include the removed member');
   }
-  // 16: duplicate
-  const dup = await env.DB.prepare("SELECT 1 FROM messages WHERE user_id = ? AND direction = 'in' AND activity_id = ?").bind(user.id, act.id).first();
-  if (dup) return 'duplicate';
+  if (prior) return 'duplicate';
   // Decide
   const action = await decide(env, user.id, act.actor);
   if (action === 'block') return 'accepted';
@@ -238,30 +248,29 @@ async function receive(env: Env, ctx: ExecutionContext, user: UserRow, act: Inbo
     const waiting = (await env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE user_id = ? AND direction = 'in' AND state = 'request' AND actor = ?").bind(user.id, act.actor).first<{ n: number }>())?.n ?? 0;
     if (waiting >= MAX_REQUESTS_PER_SENDER) return 'accepted';
   }
-  // Thread state
-  if (!thread) {
-    const members = act.type === 'Create' ? [...new Set([act.actor, ...act.to])] : [...new Set(act.members)];
-    if (members.length > MAX_GROUP) throw new HttpError(422, 'group_too_large', `at most ${MAX_GROUP} members`);
-    await env.DB.prepare('INSERT OR IGNORE INTO threads (user_id, uri, creator, members, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .bind(user.id, threadUri, creator, JSON.stringify(members), now, now).run();
-  } else if (act.type !== 'Create') {
-    await env.DB.prepare('UPDATE threads SET members = ?, updated_at = ? WHERE id = ?').bind(JSON.stringify([...new Set(act.members)]), now, thread.id).run();
-  } else {
-    await env.DB.prepare('UPDATE threads SET updated_at = ? WHERE id = ?').bind(now, thread.id).run();
-  }
-  // Sequence / gap
+  const guard = thread
+    ? membershipGuard(db, 'EXISTS (SELECT 1 FROM threads WHERE id = ? AND membership_seq = ? AND members = ? AND member_since = ?)',
+      thread.id, thread.membership_seq, thread.members, thread.member_since)
+    : membershipGuard(db, 'NOT EXISTS (SELECT 1 FROM threads WHERE user_id = ? AND uri = ?)', user.id, threadUri);
   const seq: number = act.type === 'Create' ? act.note['am:seq'] : act.seq;
-  const last = (await env.DB.prepare('SELECT last FROM seqs WHERE user_id = ? AND thread = ? AND actor = ?').bind(user.id, threadUri, act.actor).first<{ last: number }>())?.last ?? 0;
-  const gap = Math.max(0, seq - last - 1);
-  await env.DB.prepare('INSERT INTO seqs (user_id, thread, actor, last) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, thread, actor) DO UPDATE SET last = MAX(last, excluded.last)')
-    .bind(user.id, threadUri, act.actor, seq).run();
   const state = action === 'allow' ? 'queued' : 'request';
-  const ins = await env.DB.prepare(`INSERT OR IGNORE INTO messages (user_id, direction, activity_id, type, note_id, thread, actor, activity, published, state, gap_before, received_at)
-    VALUES (?, 'in', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`)
-    .bind(user.id, act.id, act.type, act.type === 'Create' ? act.note.id : null, threadUri, act.actor, JSON.stringify(act.raw), act.raw.published, state, gap, now).first<{ id: number }>();
-  if (!ins) return 'duplicate';
-  await onQueued(env, ctx, user, ins.id, state === 'queued');
-  void me;
+  const writes = [
+    membershipGuard(db, `NOT EXISTS (${seen})`, user.id, act.id), guard,
+    ...recordRoster(db, user.id, threadUri, thread, act, now),
+    db.prepare(`INSERT INTO messages (user_id, direction, activity_id, type, note_id, thread, actor, activity, published, state, gap_before, received_at)
+      VALUES (?1, 'in', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+        MAX(0, ?10 - 1 - COALESCE((SELECT last FROM seqs WHERE user_id = ?1 AND thread = ?5 AND actor = ?6), 0)), ?11)`)
+      .bind(user.id, act.id, act.type, act.type === 'Create' ? act.note.id : null, threadUri, act.actor, JSON.stringify(act.raw), act.raw.published, state, seq, now),
+    db.prepare('INSERT INTO seqs (user_id, thread, actor, last) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, thread, actor) DO UPDATE SET last = MAX(last, excluded.last)')
+      .bind(user.id, threadUri, act.actor, seq),
+  ];
+  if (state === 'request') writes.unshift(membershipGuard(db,
+    "((SELECT count(*) FROM messages WHERE user_id = ? AND direction = 'in' AND state = 'request' AND actor = ?) < ?)",
+    user.id, act.actor, MAX_REQUESTS_PER_SENDER));
+  if (state === 'queued') writes.push(db.prepare(`INSERT INTO inbox_queue (user_id, message_id, created_at)
+    SELECT user_id, id, ? FROM messages WHERE user_id = ? AND direction = 'in' AND activity_id = ?`).bind(now, user.id, act.id));
+  await db.batch(writes);
+  ctx.waitUntil(doorbell(env, ctx, user.id, false).catch(e => console.log('[doorbell] error', String(e))));
   return 'accepted';
 }
 

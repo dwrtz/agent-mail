@@ -1,5 +1,5 @@
 // Policy (R7), the inbox queue (R8) and the doorbell (R13).
-import { Env, HttpError, nowIso, UserRow, userById, addressOf, parseJson } from './env';
+import { Env, HttpError, nowIso, userById, addressOf, parseJson } from './env';
 import { isUrl } from '../shared/activity';
 
 export async function decide(env: Env, userId: number, actor: string): Promise<'allow' | 'block' | 'request'> {
@@ -7,11 +7,6 @@ export async function decide(env: Env, userId: number, actor: string): Promise<'
   const rows = (await env.DB.prepare('SELECT subject, action FROM rules WHERE user_id = ? AND subject IN (?, ?)').bind(userId, actor, `domain:${host}`).all<{ subject: string; action: 'allow' | 'block' }>()).results;
   const a = rows.find(r => r.subject === actor) ?? rows.find(r => r.subject === `domain:${host}`);
   return a ? a.action : 'request';
-}
-
-export async function onQueued(env: Env, ctx: ExecutionContext, user: UserRow, messageId: number, queued: boolean) {
-  if (queued) await env.DB.prepare('INSERT INTO inbox_queue (user_id, message_id, created_at) VALUES (?, ?, ?)').bind(user.id, messageId, nowIso()).run();
-  ctx.waitUntil(doorbell(env, ctx, user.id, false).catch(e => console.log('[doorbell] error', String(e))));
 }
 
 // Unacked for one consumer (?1 user, ?2 consumer): past its high-water mark and not individually acked.

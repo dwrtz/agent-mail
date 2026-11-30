@@ -109,7 +109,15 @@ export async function prepareApproval(env: Env, ctx: ExecutionContext, user: Use
   if (!a) throw new HttpError(404, 'not_found', 'no such approval');
   if (a.kind !== 'send') throw new HttpError(400, 'bad_request', 'only a held message needs preparing');
   if (a.status !== 'pending') throw new HttpError(409, 'already_decided', `this was already ${a.status}`);
-  return refreshDraft(env, ctx, user, a.ref);
+  try {
+    return await refreshDraft(env, ctx, user, a.ref);
+  } catch (e) {
+    if (e instanceof HttpError && e.code === 'membership_changed') {
+      await env.DB.prepare("UPDATE approvals SET status = 'failed', result = ?, decided_at = ? WHERE id = ? AND user_id = ? AND status = 'pending'")
+        .bind(JSON.stringify({ error: e.code, detail: e.message }), nowIso(), id, user.id).run();
+    }
+    throw e;
+  }
 }
 
 const STALE_MS = 2 * 60_000;

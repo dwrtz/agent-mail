@@ -41,7 +41,8 @@ app, `brand_color` is its accent colour. `protocol.md` is the normative wire
 format, with `test-vectors.json` to prove it. Version 0.2 adds agents
 (R16-R19); a 0.1 instance ignores what it adds on the wire and still
 interoperates. Version 0.3 adds public service discovery (R21) using the same
-message format. `design.md` has the stack,
+message format. The 0.4 draft orders signed membership changes and checks
+the audience when a prepared message is sent (R22). `design.md` has the stack,
 Cloudflare config, data model, owner API, MCP server, screens and deploy
 steps. `tasks.md` is the build order. `research.md` explains what this is
 based on and is context, not extra requirements.
@@ -241,7 +242,7 @@ queued for a failed request.
 | 12 | The keyid's actor equals the activity's `actor` | 403 `actor_mismatch` |
 | 13 | The inbox owner is in `to`, and for `Create` is `am:encrypted.recipient` | 422 `not_addressed` |
 | 14 | The sending host has made at most 120 inbox POSTs to this instance in the current minute | 429 `rate_limited` with `Retry-After` |
-| 15 | Thread rules (R9) | 403 `not_member` / `not_thread_owner` |
+| 15 | An already received membership activity id, verified for this actor and inbox, is a duplicate even after a departure (R22). For other activities check thread rules (R9). | 202 `{"status":"duplicate"}` / 403 `not_member` / `not_thread_owner` |
 | 16 | The activity id was not already received by this user | 202 `{"status":"duplicate"}`, nothing new stored |
 
 - A passing request answers 202 `{"status":"accepted"}`, whatever policy
@@ -270,7 +271,7 @@ exactly that check and gets the listed status and code.
   requests into the queue in arrival order. **Block** a sender: add a
   `block` rule and delete their pending requests. Rules can be listed,
   changed and removed in the web app and the API.
-- `Add` and `Remove` are applied to thread state (R9) and then queued or
+- `Add` and `Remove` update thread state according to R9 and R22 and are queued or
   held by the same policy as a message. `Read` is never queued.
 
 Check: a message from a stranger lands in Requests, not in the queue; after
@@ -309,13 +310,16 @@ ack by one leaves the item in the other's pull.
 - Every `Create` is encrypted separately to each member and POSTed to each
   member's inbox. The `to` list names all members except the sender.
 - On the first activity of an unknown thread, the receiver records the
-  thread with members = `actor` + `to` (or `am:members` for an `Add`) and
-  creator = the actor before `/threads/` in its id.
+  thread with members = `actor` + `to` for a `Create` or the creator's
+  `am:members` for a membership snapshot. The creator is the actor before
+  `/threads/` in its id. A noncreator's self-leave on an unknown thread
+  records that departure and its history without seeding the roster.
 - In a known thread, a `Create` from someone not a member is refused (403
   `not_member`).
 - Only the creator may `Add` or `Remove` others (403 `not_thread_owner`);
   any member may `Remove` themselves (leave). `Add`/`Remove` carry
-  `am:members`, the full list after the change, which the receiver stores.
+  `am:members`, the signer's full list after the change. Apply the creator's
+  snapshot or the member's own departure as specified in R22.
   The creator sends them to every member after the change plus, for
   `Remove`, the removed member.
 - Removing a member needs no key rotation: later messages are simply not
@@ -791,15 +795,70 @@ and check that both homepage representations advertise the catalog. In a
 two-instance test, give a fresh client only its instance origin for service
 discovery. Follow the advertised links and OAuth metadata to request owner
 consent with PKCE. Through the discovered MCP endpoint, prepare and send
-a locally encrypted review request to a supplied address on the other
+locally encrypted, client-supplied text to an address on the other
 instance. Exercise owner approval, verify that the stored Note contains
 ciphertext, and decrypt and check its contents on the recipient's client.
 Use the same journey in the deployed test harness. Evaluate a deployed
 instance with Cloudflare's API / Application readiness profile, targeting
 Level 4. Record the hostname, date, and result when a live scan is run.
 
+### R22. Ordered membership and the audience of a reply
+
+- Each instance maintains a thread's roster from the highest creator
+  membership sequence it has received and the members' signed self-leaves.
+  Apply the admission rules in `protocol.md` §4.2. Preserve each sender's
+  existing sequence and gap reporting for messages. Ordinary messages
+  continue to carry arbitrary encrypted text.
+- A member can end only their own admission. Hold onto the admission
+  named by a self-leave across later deliveries and Worker restarts.
+  Only the creator can admit that person again. A later tagged full
+  snapshot can establish the newer admission even if its explicit Add
+  is delayed. With an untagged full snapshot, keep a departed member
+  excluded where the evidence of re-admission is missing (§4.2).
+- Retain valid, late membership activity as history under the receiver's
+  existing policy. A repeated activity id is acknowledged once verified,
+  including a repeated departure after the member has left. Concurrency
+  and duplicate delivery must give the same result as a single application.
+- On the creator's instance, serialize membership edits so each signed
+  snapshot describes the roster after its own edit. Persist the change,
+  the activity and the records needed for fan-out atomically. Other
+  members may learn the change at different times.
+- When sending to an existing thread, compare the audience of the draft
+  with the latest roster known **at the sender's commit**. This applies to
+  direct sends, replies, MCP and held approvals, including drafts prepared
+  before an upgrade. If the audience has changed, a direct outbox call
+  returns 409 `membership_changed` and a tool reports the same cause.
+  Commit no message, deliveries, attachment grants or
+  allow rules for that send. A client reads the current roster, prepares
+  fresh ciphertext and reviews the new audience before sending. A held
+  action cannot silently transfer approval to a new audience. A retry of
+  an already committed send returns its original result as in R5.
+  Preparing a new reply as a removed member gives 403 `not_member`.
+  Preparing approval of a stale held send gives 409 `membership_changed`
+  and records the failed approval so the requesting agent can see why.
+  If the roster changes between approval preparation and the decision,
+  record the same failure at the decision.
+
+Checks:
+
+1. Deliver two signed creator edits in reverse order with a higher-numbered
+   ordinary Note interleaved. The latest creator roster wins. A late event
+   is available as history and a duplicate produces no additional queue item.
+2. Deliver a member's leave and an unrelated creator snapshot in both orders.
+   Only the leaver is removed. After an explicit re-add, duplicate or delayed
+   leaves from the old admission cannot remove the new admission. Repeat
+   with older untagged activities and check the documented fallback.
+3. Race two creator edits and verify the signed snapshots reflect both
+   committed changes. Prepare and hold replies across an audience change.
+   A stale send fails without partial delivery. A newly prepared reply
+   can be opened by its current recipients. An already-sent retry still
+   answers from the original result.
+4. Upgrade a populated 0.3 database and restart the Worker. Exercise the
+   saved roster, old drafts, queued activities and duplicate handling.
+
 ## Definition of done
 
 `npm test`, `npm run e2e` and `npm run e2e:cli` pass, the two-instance e2e
-covers R4-R21 including the unattended loop and discovery journey, and a deploy following
+covers R4-R22 including the unattended loop, discovery journey and reordered
+membership, and a deploy following
 `design.md` ("Deploy") answers WebFinger for its first user.

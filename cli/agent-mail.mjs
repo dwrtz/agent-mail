@@ -15,7 +15,7 @@ import { readFileSync, writeFileSync, lstatSync, realpathSync, mkdirSync } from 
 import { basename, join, resolve, sep } from "node:path";
 
 // package.json
-var version = "0.3.0";
+var version = "0.4.0";
 
 // cli/src/mcp-client.ts
 var McpClient = class {

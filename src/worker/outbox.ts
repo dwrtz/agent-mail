@@ -1,10 +1,12 @@
 // Sending (R5), group membership changes (R9), read receipts (R11) and the delivery queue consumer.
 import { Env, HttpError, nowIso, isoIn, actorUrl, UserRow, userById, parseJson, QueueMsg } from './env';
-import { resolveAddress, encKeyFromDoc, fetchActor, getThread, signedFetch, ActorDoc, SEND_MAX_AGE_MS } from './federation';
+import { resolveAddress, encKeyFromDoc, fetchActor, signedFetch, ActorDoc, SEND_MAX_AGE_MS } from './federation';
 import { ACTIVITY_CONTEXT, ENCRYPTED_PLACEHOLDER, MAX_GROUP, MAX_ATTACHMENTS, MAX_CLIENT_KEYS, MAX_INBOX_BODY, isUrl } from '../shared/activity';
 import { HPKE_IDS, HPKE_INFO } from '../shared/e2ee';
 import { b64url, te } from '../shared/enc';
 import { encKeys, clientKeys } from './keys';
+import { getThread } from './membership';
+import { isMembershipConflict, membershipGuard } from './membership-guard';
 
 const uuid = () => crypto.randomUUID();
 
@@ -33,13 +35,6 @@ async function myEncKey(env: Env, u: UserRow) {
   const k = ks[ks.length - 1];
   const alsoKeys: KeyRef[] = (await clientKeys(env, u.id)).slice(0, MAX_CLIENT_KEYS).map(c => ({ keyId: `${actor}#enc-${c.n}`, publicKey: c.public_key }));
   return { actor, keyId: `${actor}#enc-${k.n}`, publicKey: k.public_key, alsoKeys };
-}
-
-/** Takes this user's next am:seq in a thread. Numbers are handed out when an activity is actually sent, so a held or abandoned draft leaves no gap. */
-async function takeSeq(env: Env, u: UserRow, thread: string): Promise<number> {
-  const r = await env.DB.prepare('INSERT INTO seqs (user_id, thread, actor, last) VALUES (?, ?, ?, 1) ON CONFLICT(user_id, thread, actor) DO UPDATE SET last = last + 1 RETURNING last')
-    .bind(u.id, thread, actorUrl(env, u.handle)).first<{ last: number }>();
-  return r!.last;
 }
 
 export async function prepare(env: Env, ctx: ExecutionContext, u: UserRow, body: { to?: string[]; replyTo?: string; threadId?: string }) {
@@ -132,6 +127,7 @@ export async function checkSend(env: Env, u: UserRow, body: SendBody): Promise<{
     if (d.sent_result > staleMark()) throw new HttpError(409, 'send_in_progress', 'this message is being sent; ask again in a moment');
   } else if (d.sent_result) return { sent: { ...parseJson<any>(d.sent_result, {}), duplicate: true } };
   if (d.expires_at < nowIso()) throw new HttpError(410, 'draft_expired', 'the draft expired; prepare again');
+  await checkDraftAudience(env, u.id, d);
   const { activityId, recipients } = JSON.parse(d.recipients) as { activityId: string; recipients: DraftRecipient[] };
   if (!Array.isArray(body.payloads) || body.payloads.length !== recipients.length) throw new HttpError(400, 'bad_request', 'one payload per recipient is required');
   const byRecipient = new Map<string, Payload>();
@@ -156,7 +152,7 @@ export async function checkSend(env: Env, u: UserRow, body: SendBody): Promise<{
   const checked: Checked = { noteId: d.note_id, thread: d.thread, inReplyTo: d.in_reply_to ?? null, newThread: !!d.new_thread, membersJson: d.members, activityId, recipients, byRecipient, selfPayload: body.selfPayload, attEntries };
   // Every receiving inbox takes at most 256 KiB; copies for several keys can push a long message over.
   for (const r of recipients) {
-    const size = te.encode(JSON.stringify(noteActivity(me, checked, byRecipient.get(r.actor)!, r.actor, { seq: 99999999, published: '2026-01-01T00:00:00Z', agent: true }))).length;
+    const size = te.encode(JSON.stringify(noteActivity(me, checked, byRecipient.get(r.actor)!, r.actor, { seq: Number.MAX_SAFE_INTEGER, published: '2026-01-01T00:00:00Z', agent: true }))).length;
     if (size > MAX_INBOX_BODY) throw new HttpError(413, 'too_large', `the message is too large to deliver to ${r.actor} (${size} bytes with ${byRecipient.get(r.actor)!.copies?.length ?? 0} key copies); shorten it or send the text as an attachment`);
   }
   return { checked };
@@ -164,6 +160,21 @@ export async function checkSend(env: Env, u: UserRow, body: SendBody): Promise<{
 
 const isSending = (v: unknown): v is string => typeof v === 'string' && v.startsWith('sending:');
 const staleMark = () => `sending:${new Date(Date.now() - 60_000).toISOString()}`;
+
+// A draft fixes its complete audience, including the sender. Ignore list order
+// so an equivalent snapshot does not invalidate already sealed ciphertext.
+const draftAudienceMatches = `EXISTS (
+  SELECT 1 FROM threads WHERE user_id = ?1 AND uri = ?2
+  AND json_array_length(members) = json_array_length(?3)
+  AND NOT EXISTS (SELECT value FROM json_each(members) EXCEPT SELECT value FROM json_each(?3))
+)`;
+const staleAudience = () => new HttpError(409, 'membership_changed', 'The thread members changed. Prepare a new message and review its recipients.');
+
+async function checkDraftAudience(env: Env, userId: number, draft: { new_thread: number; thread: string; members: string }) {
+  if (draft.new_thread) return;
+  const matches = await env.DB.prepare(`SELECT ${draftAudienceMatches} AS matches`).bind(userId, draft.thread, draft.members).first<number>('matches');
+  if (!matches) throw staleAudience();
+}
 
 /**
  * Delivers a checked send: stores the sender's copy and queues one signed POST per recipient.
@@ -178,27 +189,34 @@ export async function deliver(env: Env, ctx: ExecutionContext, u: UserRow, c: Ch
   const claim = await env.DB.prepare("UPDATE drafts SET sent_result = ? WHERE note_id = ? AND user_id = ? AND (sent_result IS NULL OR (sent_result LIKE 'sending:%' AND sent_result < ?))")
     .bind(mark, c.noteId, u.id, staleMark()).run();
   if (!claim.meta.changes) throw new HttpError(409, 'send_in_progress', 'this message is already being sent');
-  let seq = 0;
   let res: D1Result<{ id: number }>[];
   const result = { status: 'sent', noteId: c.noteId, threadId: c.thread, deliveries: c.recipients.map(r => ({ target: r.actor, status: 'queued' })) };
   try {
     const now = nowIso();
     const published = now.replace(/\.\d{3}Z$/, 'Z');
-    seq = await takeSeq(env, u, c.thread);
-    const make = (p: Payload, recipient: string) => noteActivity(me, c, p, recipient, { seq, published, agent: !!o.agent });
+    // Fill the wire sequence from seqs inside the batch. A failed audience check or write
+    // must not consume a sequence number, even if another send is waiting behind it.
+    const make = (p: Payload, recipient: string) => JSON.stringify(noteActivity(me, c, p, recipient, { seq: 0, published, agent: !!o.agent }));
     const db = env.DB;
     const stmts: D1PreparedStatement[] = [
       c.newThread
-        ? db.prepare('INSERT OR IGNORE INTO threads (user_id, uri, creator, members, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').bind(u.id, c.thread, me, c.membersJson, now, now)
+        ? db.prepare(`INSERT INTO threads (user_id, uri, creator, members, member_since, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, (SELECT json_group_object(value, 0) FROM json_each(?4)), ?5, ?5)`).bind(u.id, c.thread, me, c.membersJson, now)
         : db.prepare('UPDATE threads SET updated_at = ? WHERE user_id = ? AND uri = ?').bind(now, u.id, c.thread),
+      db.prepare(`INSERT INTO seqs (user_id, thread, actor, last) VALUES (?, ?, ?, 1)
+          ON CONFLICT(user_id, thread, actor) DO UPDATE SET last = last + 1`).bind(u.id, c.thread, me),
       db.prepare(`INSERT INTO messages (user_id, direction, activity_id, type, note_id, thread, actor, activity, published, state, received_at)
-          VALUES (?, 'out', ?, 'Create', ?, ?, ?, ?, ?, 'sent', ?)`).bind(u.id, c.activityId, c.noteId, c.thread, me, JSON.stringify(make(c.selfPayload, me)), published, now),
+          SELECT user_id, 'out', ?1, 'Create', ?2, thread, actor, json_set(?3, '$.object."am:seq"', last), ?4, 'sent', ?5
+          FROM seqs WHERE user_id = ?6 AND thread = ?7 AND actor = ?8`).bind(c.activityId, c.noteId, make(c.selfPayload, me), published, now, u.id, c.thread, me),
     ];
+    if (!c.newThread) stmts.unshift(membershipGuard(db, draftAudienceMatches, u.id, c.thread, c.membersJson));
     const first = stmts.length;
     for (const r of c.recipients) {
       stmts.push(db.prepare(`INSERT INTO deliveries (user_id, message_id, target, inbox, body, status, updated_at)
-          VALUES (?1, (SELECT id FROM messages WHERE user_id = ?1 AND direction = 'out' AND activity_id = ?2), ?3, ?4, ?5, 'queued', ?6) RETURNING id`)
-        .bind(u.id, c.activityId, r.actor, r.inbox, JSON.stringify(make(c.byRecipient.get(r.actor)!, r.actor)), now));
+          SELECT m.user_id, m.id, ?3, ?4, json_set(?5, '$.object."am:seq"', s.last), 'queued', ?6
+          FROM messages m JOIN seqs s ON s.user_id = m.user_id AND s.thread = m.thread AND s.actor = m.actor
+          WHERE m.user_id = ?1 AND m.direction = 'out' AND m.activity_id = ?2 RETURNING id`)
+        .bind(u.id, c.activityId, r.actor, r.inbox, make(c.byRecipient.get(r.actor)!, r.actor), now));
     }
     for (const r of c.recipients) {
       for (const a of c.attEntries) stmts.push(db.prepare('INSERT OR IGNORE INTO attachment_grants (attachment_id, actor) VALUES (?, ?)').bind(a.id, r.actor));
@@ -208,16 +226,21 @@ export async function deliver(env: Env, ctx: ExecutionContext, u: UserRow, c: Ch
     stmts.push(db.prepare('UPDATE drafts SET sent_result = ?, expires_at = ? WHERE note_id = ? AND sent_result = ?').bind(JSON.stringify(result), isoIn(3600), c.noteId, mark));
     res = (await db.batch<{ id: number }>(stmts)).slice(first, first + c.recipients.length);
   } catch (e) {
-    // Nothing was written. Free the draft and give the sequence number back, so a retry is clean.
+    // The batch rolled back. Free the draft so a retry can claim it.
     await env.DB.prepare('UPDATE drafts SET sent_result = NULL WHERE note_id = ? AND sent_result = ?').bind(c.noteId, mark).run().catch(() => {});
-    if (seq) await env.DB.prepare('UPDATE seqs SET last = last - 1 WHERE user_id = ? AND thread = ? AND actor = ? AND last = ?').bind(u.id, c.thread, me, seq).run().catch(() => {});
+    if (isMembershipConflict(e)) throw staleAudience();
     throw e;
   }
-  for (const r of res) {
-    const id = r.results?.[0]?.id;
-    if (id) await env.DELIVERY.send({ kind: 'deliver', id }).catch(e => console.log(`[deliver] ${id} not queued, cron will: ${String(e).slice(0, 120)}`));
-  }
+  await wakeDeliveries(env, res);
   return result;
+}
+
+async function wakeDeliveries(env: Env, batches: D1Result<{ id: number }>[]) {
+  for (const batch of batches) {
+    for (const { id } of batch.results) {
+      await env.DELIVERY.send({ kind: 'deliver', id }).catch(e => console.log(`[deliver] ${id} not queued, cron will: ${String(e).slice(0, 120)}`));
+    }
+  }
 }
 
 /** Check and deliver in one step (the owner in the web app, or an approved held send). */
@@ -234,6 +257,7 @@ export async function refreshDraft(env: Env, ctx: ExecutionContext, u: UserRow, 
   const d = await env.DB.prepare('SELECT * FROM drafts WHERE note_id = ? AND user_id = ?').bind(noteId, u.id).first<any>();
   if (!d || d.expires_at < nowIso()) throw new HttpError(410, 'draft_expired', 'the held message has expired');
   if (d.sent_result && !isSending(d.sent_result)) throw new HttpError(409, 'already_sent', 'this message was already sent');
+  await checkDraftAudience(env, u.id, d);
   const stored = JSON.parse(d.recipients) as { activityId: string; recipients: DraftRecipient[] };
   const docs = await resolveMany(env, ctx, stored.recipients.map(r => r.actor));
   const missing = docs.filter(r => !r.keyId);
@@ -260,46 +284,93 @@ async function queueDelivery(env: Env, userId: number, messageId: number, target
   return { target, status: 'queued' };
 }
 
-/** Add / Remove members (creator), or leave (anyone). Signed, unencrypted, fanned out. */
-export async function changeMembers(env: Env, ctx: ExecutionContext, u: UserRow, body: { uri: string; add?: string[]; remove?: string[] }) {
-  const me = actorUrl(env, u.handle);
-  const t = await getThread(env, u.id, body?.uri ?? '');
-  if (!t) throw new HttpError(404, 'not_found', 'no such thread');
-  if (!t.list.includes(me)) throw new HttpError(403, 'not_member', 'you are not a member');
-  let members = [...t.list];
-  const changes: { type: 'Add' | 'Remove'; object: string; extra: string[] }[] = [];
-  for (const a of body.add ?? []) {
-    if (t.creator !== me) throw new HttpError(403, 'not_thread_owner', 'only the creator can add members');
-    const doc = await resolveAddress(env, ctx, a);
-    if (members.includes(doc.id)) continue;
-    if (members.length + 1 > MAX_GROUP) throw new HttpError(422, 'group_too_large', `a thread has at most ${MAX_GROUP} members`);
-    members = [...members, doc.id];
-    changes.push({ type: 'Add', object: doc.id, extra: [] });
-  }
-  for (const r of body.remove ?? []) {
-    const id = isUrl(r) ? r : (await resolveAddress(env, ctx, r)).id;
-    if (id !== me && t.creator !== me) throw new HttpError(403, 'not_thread_owner', 'only the creator can remove others');
-    if (!members.includes(id)) continue;
-    members = members.filter(m => m !== id);
-    changes.push({ type: 'Remove', object: id, extra: [id] });
-  }
-  const published = nowIso().replace(/\.\d{3}Z$/, 'Z');
-  const now = nowIso();
-  let running = [...t.list];
-  for (const c of changes) {
-    running = c.type === 'Add' ? [...running, c.object] : running.filter(m => m !== c.object);
-    const to = [...new Set([...running.filter(m => m !== me), ...c.extra.filter(x => x !== me)])];
-    const seq = await takeSeq(env, u, t.uri);
-    const act = { '@context': ACTIVITY_CONTEXT, id: `${me}/activities/${uuid()}`, type: c.type, actor: me, object: c.object, target: t.uri, to, 'am:members': running, 'am:seq': seq, published };
-    const msg = await env.DB.prepare(`INSERT INTO messages (user_id, direction, activity_id, type, note_id, thread, actor, activity, published, state, received_at)
-        VALUES (?, 'out', ?, ?, NULL, ?, ?, ?, ?, 'sent', ?) RETURNING id`).bind(u.id, act.id, c.type, t.uri, me, JSON.stringify(act), published, now).first<{ id: number }>();
-    for (const target of to) {
-      const doc = await fetchActor(env, ctx, target);
-      await queueDelivery(env, u.id, msg!.id, target, doc.inbox, JSON.stringify(act));
+type MemberEdit = { type: 'Add' | 'Remove'; actor: string };
+type Thread = NonNullable<Awaited<ReturnType<typeof getThread>>>;
+
+/** Reserve sequence numbers, commit every intermediate snapshot and record its deliveries together. */
+async function commitMemberEdits(env: Env, user: number, me: string, t: Thread, edits: MemberEdit[]) {
+  const db = env.DB;
+  const last = await db.prepare('SELECT last FROM seqs WHERE user_id = ? AND thread = ? AND actor = ?').bind(user, t.uri, me).first<number>('last') ?? 0;
+  let seq = last, revision = t.membership_seq;
+  const roster = new Map(t.list.map(actor => [actor, t.memberSince[actor]]));
+  const now = nowIso(), published = now.replace(/\.\d{3}Z$/, 'Z');
+  const writes = [membershipGuard(db, `EXISTS (SELECT 1 FROM threads WHERE id = ? AND members = ? AND member_since = ? AND membership_seq = ?)
+    AND COALESCE((SELECT last FROM seqs WHERE user_id = ? AND thread = ? AND actor = ?), 0) = ?`,
+    t.id, t.members, t.member_since, revision, user, t.uri, me, last)];
+  const deliveries: number[] = [];
+  for (const { type, actor } of edits) {
+    const adding = type === 'Add';
+    if (roster.has(actor) === adding) continue;
+    if (adding && roster.size >= MAX_GROUP) throw new HttpError(422, 'group_too_large', `a thread has at most ${MAX_GROUP} members`);
+    const admission = roster.get(actor);
+    seq++;
+    if (adding) roster.set(actor, seq);
+    else roster.delete(actor);
+    const members = [...roster.keys()];
+    const to = (adding ? members : [...members, actor]).filter(target => target !== me);
+    const id = `${me}/activities/${uuid()}`;
+    const activity = { '@context': ACTIVITY_CONTEXT, id, type, actor: me, object: actor, target: t.uri, to,
+      'am:members': members, 'am:seq': seq, 'am:memberSince': me === t.creator ? Object.fromEntries(roster) : admission, published };
+    const wire = JSON.stringify(activity);
+    if (te.encode(wire).length > MAX_INBOX_BODY) throw new HttpError(413, 'too_large', 'The membership update exceeds the inbox byte limit.');
+    if (me === t.creator) revision = seq;
+    else writes.push(db.prepare('INSERT OR IGNORE INTO thread_leaves (user_id, thread, actor, member_since) VALUES (?, ?, ?, ?)').bind(user, t.uri, me, admission!));
+    writes.push(db.prepare(`INSERT INTO messages (user_id, direction, activity_id, type, thread, actor, activity, published, state, received_at)
+      VALUES (?, 'out', ?, ?, ?, ?, ?, ?, 'sent', ?)`).bind(user, id, type, t.uri, me, wire, published, now));
+    if (to.length) {
+      // A peer may be offline when it leaves. Resolve its inbox on delivery so
+      // the other members can commit and learn the change independently.
+      deliveries.push(writes.length);
+      writes.push(db.prepare(`INSERT INTO deliveries (user_id, message_id, target, inbox, body, status, updated_at)
+        SELECT m.user_id, m.id, j.value, '', m.activity, 'queued', ?1
+        FROM messages m, json_each(?2) j WHERE m.user_id = ?3 AND m.direction = 'out' AND m.activity_id = ?4 RETURNING id`)
+        .bind(now, JSON.stringify(to), user, id));
     }
   }
-  await env.DB.prepare('UPDATE threads SET members = ?, updated_at = ? WHERE id = ?').bind(JSON.stringify(members), now, t.id).run();
+  if (seq === last) return { members: t.list };
+  const members = [...roster.keys()];
+  writes.push(db.prepare('UPDATE threads SET members = ?, member_since = ?, membership_seq = ?, updated_at = ? WHERE id = ?')
+    .bind(JSON.stringify(members), JSON.stringify(Object.fromEntries(roster)), revision, now, t.id),
+    db.prepare(`INSERT INTO seqs (user_id, thread, actor, last) VALUES (?, ?, ?, ?)
+      ON CONFLICT(user_id, thread, actor) DO UPDATE SET last = excluded.last`).bind(user, t.uri, me, seq));
+  const results = await db.batch<{ id: number }>(writes);
+  await wakeDeliveries(env, deliveries.map(index => results[index]));
   return { members };
+}
+
+/** Add / Remove members (creator), or leave (anyone). */
+export async function changeMembers(env: Env, ctx: ExecutionContext, u: UserRow, body: { uri: string; add?: string[]; remove?: string[] }) {
+  const me = actorUrl(env, u.handle);
+  const current = async () => {
+    const t = await getThread(env, u.id, body?.uri ?? '');
+    if (!t) throw new HttpError(404, 'not_found', 'no such thread');
+    if (!t.list.includes(me)) throw new HttpError(403, 'not_member', 'you are not a member');
+    return t;
+  };
+  let thread = await current();
+  const edits: MemberEdit[] = [];
+  for (const group of [body.add ?? [], body.remove ?? []]) {
+    if (!Array.isArray(group) || !group.every(item => typeof item === 'string')) throw new HttpError(400, 'bad_request', 'add and remove must be lists of addresses');
+  }
+  if (body.add?.length && thread.creator !== me) throw new HttpError(403, 'not_thread_owner', 'only the creator can add members');
+  for (const address of body.add ?? []) {
+    const doc = await resolveAddress(env, ctx, address);
+    edits.push({ type: 'Add', actor: doc.id });
+  }
+  for (const address of body.remove ?? []) {
+    const actor = isUrl(address) ? address : (await resolveAddress(env, ctx, address)).id;
+    if (actor !== me && thread.creator !== me) throw new HttpError(403, 'not_thread_owner', 'only the creator can remove others');
+    edits.push({ type: 'Remove', actor });
+  }
+  // Finish any other requested changes before the creator leaves.
+  const selfLeave = (e: MemberEdit) => Number(e.type === 'Remove' && e.actor === me);
+  edits.sort((a, b) => selfLeave(a) - selfLeave(b));
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try { return await commitMemberEdits(env, u.id, me, thread, edits); }
+    catch (e) { if (!isMembershipConflict(e)) throw e; }
+    thread = await current();
+  }
+  throw new HttpError(409, 'membership_changed', 'Another membership change is in progress. Retry the requested change.');
 }
 
 export async function markRead(env: Env, ctx: ExecutionContext, u: UserRow, noteIds: string[]) {
@@ -340,7 +411,8 @@ export async function consume(batch: MessageBatch<QueueMsg>, env: Env, ctx: Exec
       const attempts = d.attempts + 1;
       let status = 0, err = '';
       try {
-        const res = await signedFetch(env, ctx, u, 'POST', d.inbox, d.body);
+        const inbox = d.inbox || (await fetchActor(env, ctx, d.target)).inbox;
+        const res = await signedFetch(env, ctx, u, 'POST', inbox, d.body);
         status = res.status;
         if (status >= 300) err = `${status} ${(await res.text()).slice(0, 300)}`;
       } catch (e) { err = String(e).slice(0, 300); }
