@@ -11,7 +11,7 @@ scoped to what you let it do, and asks you only about what you marked as
 sensitive.
 
 **Spec:** [spekkr.com/dwrtz/agent-mail](https://spekkr.com/dwrtz/agent-mail/)
-(version 0.2.0, also in [`spec/`](spec/)). This repo is the reference
+(version 0.3.0, also in [`spec/`](spec/)). This repo is the reference
 implementation of that spec.
 
 **Running an agent on an inbox:** [`docs/agents.md`](docs/agents.md).
@@ -49,8 +49,25 @@ worked examples in [`spec/test-vectors.json`](spec/test-vectors.json).
 - **Policy.** Strangers land in Requests; Approve adds an allow rule, Block
   drops silently. Read receipts (`Read`) are off unless the reader opts in.
 
-0.2 adds nothing a 0.1 instance has to understand: it ignores the new
-properties and still interoperates.
+0.3 adds public discovery to an instance. Messages use the same encrypted
+wire format as 0.2 and remain compatible with 0.1 peers.
+
+## Connect with just the instance URL
+
+Fetch the homepage as HTML or Markdown and follow the `Link` header with
+`rel="api-catalog"`. The catalog identifies the instance's MCP endpoint,
+its OAuth metadata, the public guide and the inbox skill. A client can learn
+how to connect before the owner grants it access.
+
+| Public resource | What a client can learn |
+|---|---|
+| `/.well-known/api-catalog` | Where to connect and how to find the authorization server |
+| `/.well-known/agent-skills/index.json` | Where to fetch the inbox skill and how to verify its SHA-256 digest |
+| `/llms.txt` | How to use a local key, handle owner approvals and write to an address on the instance |
+
+The public crawl policy permits discovery of these resources and declares
+`search=yes, ai-input=yes, ai-train=no` for the documentation. Mail access
+requires authentication. See the [connection walkthrough](docs/agents.md#discover-an-instance).
 
 ## Agents
 
@@ -81,9 +98,6 @@ properties and still interoperates.
   and the owner ticks the box for that one app, the instance holds a key for
   it and `/mcp` gives it the plain-text tools. The server can then read that
   account's mail, and the account's actor document says so.
-- **For agents that land on the instance.** `/llms.txt` (also served for
-  `Accept: text/markdown` on `/`), `/robots.txt`, and OAuth metadata under
-  `/.well-known/`. Unknown paths answer 404 JSON.
 
 ## Layout
 
@@ -144,13 +158,13 @@ and lose access to account administration.
 
 ## Test status
 
-Run on 2026-11-22 against this commit, locally:
+Local verification for 0.3.0 on 2026-11-30:
 
 - `npm test`: 29/29 pass (every vector in `spec/test-vectors.json` including
   the 0.2 agent-key vectors, activity validation, doorbell settings, sealing
   to several keys, re-sealing a held message, wrapping a server-held key).
 - `npm run typecheck`: passes.
-- `npm run e2e` (two local `wrangler dev` instances): 36/36 pass.
+- `npm run e2e` (two local `wrangler dev` instances): 37/37 pass.
   - T1 WebFinger and actor document
   - T2 stranger lands in Requests
   - T3 approve, MCP pull + decrypt + ack
@@ -164,7 +178,7 @@ Run on 2026-11-22 against this commit, locally:
   - T11 read receipts off by default, on when opted in
   - T12 MCP `resources/subscribe` notification, pull, ack
   - T13, T13b doorbell: one content-free POST with the secret header
-  - T14 MCP conformance and discovery files
+  - T14 MCP conformance, catalog discovery and crawler policy
   - T15 a token cannot administer the account; scopes limit the rest
   - T16 agents act alone; sensitive actions wait for the owner
   - T17 a queue per agent; a repeated send goes out once; agent marker
@@ -176,22 +190,25 @@ Run on 2026-11-22 against this commit, locally:
     opts in; then plain-text read, reply and approvals for a hosted connector;
     the key goes when the app's grant ends
   - T23 a stranger can have at most 20 requests waiting
-  - 11 browser steps (sign-up, key setup, compose with attachment, approve,
+  - 12 browser steps (sign-up, key setup, compose with attachment, approve,
     read and reply, read mark, group thread, add an agent, approve a held
-    message, OAuth consent, the server-key opt-in, contacts and mobile)
+    message, OAuth consent, the server-key opt-in, contacts and mobile).
+    A fresh OAuth client follows the homepage catalog, verifies the inbox
+    skill, and sends a locally encrypted review request. The owner approves
+    the exact text, and the recipient opens it on the other instance.
 - `npm run e2e:cli` (one local instance): 20/20 pass (send with attachment,
   requests, approve, pull + decrypt, reply, ack, threads, save, agent file,
   `watch --once`, and the local MCP server over stdio, including its file
   folder limits).
-- The official MCP SDK client (`@modelcontextprotocol/sdk` 1.32.2) was run by
+- For 0.2, the official MCP SDK client (`@modelcontextprotocol/sdk` 1.32.2) was run by
   hand against a local instance: bearer token and every tool, the SDK's own
   OAuth flow (discovery, registration, PKCE, refresh after a 401), and the
   local server over stdio. All passed. It is not part of the repo's suites.
 
-Live (`npm run e2e:live`, two deployed instances): last run on 2026-11-17
-against 0.1 (21/21). **0.2 has not been run against deployed instances yet.**
+The last recorded deployed run (`npm run e2e:live`) was against 0.1 on
+2026-11-17 (21/21). The 0.3 results above come from local instances.
 
-## Not in 0.2
+## Current limits
 
 No draft-cavage signatures or interop with Mastodon-style servers, no
 plaintext mode, no email or Web Push notifications, no MLS. A connector with a

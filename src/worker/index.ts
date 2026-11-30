@@ -8,6 +8,8 @@ import { consume, requeueStale } from './outbox';
 import { setAllowLocalHttp } from '../shared/activity';
 import ui from './ui.gen';
 import { testRoutes } from './testroutes';
+import { catalogResponse, CATALOG_PATH, GUIDE_PATH, guideLink, homepageLinks, robotsTxt } from './discovery';
+import { skillResponse, SKILLS_INDEX_PATH } from './skills';
 import settings from '../../spekkr.inputs.json';
 
 const STATE_CHANGING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -32,6 +34,7 @@ function llmsTxt(env: Env): string {
 
 ## If you act for an account on this instance
 
+- Discover this instance's API at ${o}${CATALOG_PATH} and its inbox skill at ${o}${SKILLS_INDEX_PATH}.
 - MCP endpoint (Streamable HTTP): ${o}/mcp
 - Sign in with OAuth 2.1 (metadata: ${o}/.well-known/oauth-protected-resource), or send a connector token as \`Authorization: Bearer <token>\`. The owner creates agents and tokens under Settings.
 - Message text is encrypted to the account's keys, so the MCP endpoint returns ciphertext. Decrypt and encrypt on your side with the agent file the owner gave you. The agent-mail CLI does both, and \`agent-mail mcp\` runs a local MCP server with plaintext tools (read_inbox, reply, send).${serverKeysAllowed(env) ? '\n- If you cannot hold a key or run that, the owner can opt your connection in to a key held by this server; the MCP endpoint then gives you the same plain-text tools directly.' : ''}
@@ -103,19 +106,33 @@ async function handle(req: Request, env: Env, ctx: ExecutionContext): Promise<Re
       return await ownerApi(req, env, ctx, await requireCaller(env, req), path);
     }
     if (m === 'GET' || m === 'HEAD') {
+      if (path === CATALOG_PATH) return catalogResponse(env, m);
+      const skill = skillResponse(path, m);
+      if (skill) return skill;
       if (path === '/app.js') return new Response(ui.js, { headers: { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' } });
       if (path === '/app.css') return new Response(ui.css, { headers: { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'no-cache' } });
-      if (path === '/robots.txt') return new Response('User-agent: *\nAllow: /$\nAllow: /llms.txt\nDisallow: /\n', { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'max-age=3600' } });
-      if (path === '/llms.txt') return new Response(llmsTxt(env), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'max-age=300', 'access-control-allow-origin': '*' } });
+      if (path === '/robots.txt') return new Response(m === 'HEAD' ? null : robotsTxt, { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'max-age=3600' } });
+      if (path === GUIDE_PATH) return new Response(m === 'HEAD' ? null : llmsTxt(env), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'max-age=300', 'access-control-allow-origin': '*' } });
       if (APP_ROUTES.has(path)) {
+        const headers = new Headers({ vary: 'accept', link: guideLink });
+        if (path === '/') {
+          headers.set('link', homepageLinks);
+          headers.set('access-control-allow-origin', '*');
+          headers.set('access-control-expose-headers', 'Link');
+        }
         // An agent that asks for Markdown gets the description of the instance instead of a JavaScript app.
         const accept = req.headers.get('accept') ?? '';
         if (path === '/' && accept.includes('text/markdown') && !accept.includes('text/html')) {
-          return new Response(llmsTxt(env), { headers: { 'content-type': 'text/markdown; charset=utf-8', vary: 'accept', 'cache-control': 'max-age=300' } });
+          headers.set('content-type', 'text/markdown; charset=utf-8');
+          headers.set('cache-control', 'max-age=300');
+          return new Response(m === 'HEAD' ? null : llmsTxt(env), { headers });
         }
-        return new Response(ui.html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache', 'x-frame-options': 'DENY', 'referrer-policy': 'same-origin', vary: 'accept',
-          link: '</llms.txt>; rel="describedby"; type="text/plain"',
-          'content-security-policy': "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'" } });
+        headers.set('content-type', 'text/html; charset=utf-8');
+        headers.set('cache-control', 'no-cache');
+        headers.set('x-frame-options', 'DENY');
+        headers.set('referrer-policy', 'same-origin');
+        headers.set('content-security-policy', "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'");
+        return new Response(m === 'HEAD' ? null : ui.html, { headers });
       }
     }
     throw new HttpError(404, 'not_found', 'no such route');

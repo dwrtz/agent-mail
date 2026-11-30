@@ -8,10 +8,11 @@ import { gatedSend, gatedApprove, gatedBlock, gatedMembers, listApprovals, cance
 import { b64, unb64 } from '../shared/enc';
 import { HOSTED_TOOLS, HOSTED_INSTRUCTIONS, callHosted } from './hosted';
 import settings from '../../spekkr.inputs.json';
+import { version } from '../../package.json';
 
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'];
 const SERVER_NAME = settings.app_name.toLowerCase().replace(/\s+/g, '-');
-export const SERVER_VERSION = '0.2.0';
+export const SERVER_VERSION = version;
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
 const str = { type: 'string' }, int = { type: 'integer' }, bool = { type: 'boolean' };
 const copy = obj({ keyId: str, enc: str, ct: str }, ['keyId', 'enc', 'ct']);

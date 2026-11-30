@@ -1,4 +1,6 @@
 // A minimal MCP Streamable HTTP client for agent-mail's /mcp (used by the CLI and the e2e test).
+import { version } from '../../package.json';
+
 export class McpClient {
   sessionId: string | null = null;
   private n = 0;
@@ -17,7 +19,7 @@ export class McpClient {
     return data.result;
   }
   async init() {
-    const r = await this.rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'agent-mail-cli', version: '0.2.0' } });
+    const r = await this.rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'agent-mail-cli', version } });
     await fetch(this.url, { method: 'POST', headers: this.headers(), body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) });
     return r;
   }

@@ -2,6 +2,7 @@
 // Runs after suite.ts against the same accounts. Used by e2e.ts (local) and live.ts (deployed instances).
 import { Account, send, waitFor } from './lib';
 import { Ctx, Result } from './suite';
+import { checkPublicDiscovery } from './public-discovery';
 import { McpClient } from '../cli/src/mcp-client';
 import { main as cli } from '../cli/src/cli';
 import { encryptAndSend, decryptActivity, newKeyFile, resealHeld, Transport } from '../src/shared/client';
@@ -76,6 +77,7 @@ export async function runAgentSuite(c: Ctx): Promise<Result[]> {
       assert(r.status === status && (r.headers.get('content-type') ?? '').startsWith(type), `${p}: wanted ${status} ${type}, got ${r.status} ${r.headers.get('content-type')}`);
     }
     assert((await (await fetch(`${B.base}/llms.txt`)).text()).includes(`${B.base}/mcp`), 'llms.txt names the MCP endpoint');
+    await checkPublicDiscovery(B.base);
     return `${names.length} tools, all results are objects; unknown paths 404 JSON; discovery files served`;
   });
 

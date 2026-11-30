@@ -3,6 +3,7 @@
 // local command (Claude Code, Claude Desktop, Cursor, ...) gets a readable inbox this way.
 import { createInterface } from 'node:readline';
 import { Agent, insideDir } from './agent';
+import { version } from '../../package.json';
 
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
@@ -61,7 +62,7 @@ export async function serveStdio(agent: Agent, filesDir = 'agent-mail-files', in
       switch (method) {
         case 'initialize':
           return ok({ protocolVersion: VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : VERSIONS[0], capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: 'agent-mail', title: 'Agent Mail', version: '0.2.0' }, instructions: INSTRUCTIONS });
+            serverInfo: { name: 'agent-mail', title: 'Agent Mail', version }, instructions: INSTRUCTIONS });
         case 'ping': return ok({});
         case 'tools/list': await ready; return ok({ tools: tools().map(({ run: _run, scope: _scope, ...t }) => t) });
         case 'tools/call': {

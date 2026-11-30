@@ -4,10 +4,11 @@
 import { chromium, Page } from 'playwright';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { Account, waitFor } from './lib';
-import { KeyFile, decryptActivity } from '../src/shared/client';
+import { KeyFile, decryptActivity, encryptAndSend } from '../src/shared/client';
 import { main as cli } from '../cli/src/cli';
 import { McpClient } from '../cli/src/mcp-client';
-import { b64url, randomBytes, sha256 } from '../src/shared/enc';
+import { b64, b64url, randomBytes, sha256 } from '../src/shared/enc';
+import { discoverInbox } from './discover-client';
 
 export interface UiOpts {
   A: { base: string; email: string; password: string; handle: string; name: string; signup: boolean };
@@ -144,22 +145,38 @@ export async function runUi(o: UiOpts) {
       await a.locator('.tag.agent').first().waitFor();
       if (!(await a.locator('.tag.agent').first().textContent())?.includes('Claude Code')) throw new Error('the agent tag should name the agent');
     });
-    await step('An app connects with OAuth: consent screen, then a working token', async () => {
-      const reg: any = await (await fetch(`${o.A.base}/oauth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_name: 'Example Assistant', redirect_uris: ['http://localhost:9/callback'] }) })).json();
+    let reviewer: McpClient;
+    await step('R21: discover the inbox from its origin and authorize a fresh client with PKCE', async () => {
+      const service = await discoverInbox(o.A.base);
+      const redirectUri = 'http://localhost:9/callback';
+      const registration = await fetch(service.register, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_name: 'Example Assistant', redirect_uris: [redirectUri] }) });
+      if (!registration.ok) throw new Error(`client registration returned ${registration.status}`);
+      const reg: any = await registration.json();
       const verifier = b64url(randomBytes(32)), challenge = b64url(await sha256(verifier));
-      const q = new URLSearchParams({ response_type: 'code', client_id: reg.client_id, redirect_uri: 'http://localhost:9/callback', code_challenge: challenge, code_challenge_method: 'S256', state: 'ui' });
-      await a.goto(`${o.A.base}/oauth/authorize?${q}`);
+      const state = b64url(randomBytes(32));
+      const q = new URLSearchParams({ response_type: 'code', client_id: reg.client_id, redirect_uri: redirectUri, code_challenge: challenge, code_challenge_method: 'S256', state, scope: 'read send', resource: service.mcpUrl });
+      const consentUrl = `${service.authorize}?${q}`;
+      await a.goto(consentUrl);
       await a.getByText('Example Assistant').waitFor();
+      await a.getByLabel('Every message').check();
       await shot(a, 'consent');
-      const back = a.waitForRequest(r => r.url().startsWith('http://localhost:9/callback'));
+      const back = a.waitForRequest(r => r.url().startsWith(redirectUri + '?'));
       await a.getByRole('button', { name: 'Allow' }).click();
-      const code = new URL((await back).url()).searchParams.get('code');
-      if (!code) throw new Error('no code on the redirect');
-      const tk: any = await (await fetch(`${o.A.base}/oauth/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: reg.client_id }) })).json();
-      if (!tk.access_token || tk.scope !== 'read send') throw new Error(`token: ${JSON.stringify(tk)}`);
+      const callback = new URL((await back).url()).searchParams;
+      const code = callback.get('code');
+      if (!code || callback.get('state') !== state) throw new Error('OAuth callback missing the code or original state');
+      const token = await fetch(service.token, { method: 'POST', body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: reg.client_id, redirect_uri: redirectUri, resource: service.mcpUrl }) });
+      const tk: any = await token.json();
+      if (!token.ok || !tk.access_token || tk.scope !== 'read send') throw new Error(`scoped token exchange failed (${token.status})`);
+      reviewer = new McpClient(service.mcpUrl, tk.access_token);
+      await reviewer.init();
+      const tools: string[] = (await reviewer.rpc('tools/list')).tools.map((tool: { name: string }) => tool.name);
+      if (!tools.includes('prepare_message') || !tools.includes('send_message') || tools.includes('read_inbox') || tools.includes('approve')) {
+        throw new Error('expected ciphertext tools with the consented read and send scopes');
+      }
       // Signed out, the same link asks to sign in and then comes back to the consent screen.
       const fresh = await (await browser.newContext({ viewport: { width: 1200, height: 760 } })).newPage();
-      await fresh.goto(`${o.A.base}/oauth/authorize?${q}`);
+      await fresh.goto(consentUrl);
       await fresh.getByLabel('Email').fill(o.A.email); await fresh.getByLabel('Password').fill(o.A.password);
       await fresh.getByRole('button', { name: 'Sign in' }).click();
       await fresh.getByText('Example Assistant').waitFor();
@@ -200,6 +217,32 @@ export async function runUi(o: UiOpts) {
       await mp.locator('.threads a').first().click();
       await mp.getByText('hook up the connector').waitFor();
       await mp.screenshot({ path: `${o.shots}/thread-mobile.png` });
+    });
+    await step('R21: owner approves a locally sealed review request and the second instance decrypts it', async () => {
+      if (new URL(o.B.base).origin === new URL(o.A.base).origin) throw new Error('review must cross two instance origins');
+      const subject = `Release review ${crypto.randomUUID()}`;
+      const text = `Please review the rollout checklist ${crypto.randomUUID()}.`;
+      const held = await encryptAndSend({
+        prepare: args => reviewer.tool('prepare_message', args),
+        upload: bytes => reviewer.tool('upload_attachment', { base64: b64(bytes) }),
+        send: body => reviewer.tool('send_message', body),
+      }, { to: [o.B.address] }, { subject, text, agentName: 'Example Assistant' });
+      if (held.status !== 'pending_approval' || held.reason !== 'all_sends') throw new Error('the send did not honor the approval policy');
+      await a.getByRole('link', { name: /Approvals/ }).click();
+      const card = a.locator('.approval').filter({ hasText: subject });
+      await card.getByText(text, { exact: true }).waitFor();
+      await card.getByRole('button', { name: 'Approve' }).click();
+      const stored = await waitFor('approved review on the other instance', async () =>
+        (await o.B.api('/api/queue?limit=100')).items.find((item: any) => item.noteId === held.noteId));
+      const note = stored.activity.object;
+      const serialized = JSON.stringify(stored.activity);
+      if (note.type !== 'Note' || !note['am:encrypted']?.ct || !note['am:encrypted'].enc || serialized.includes(subject) || serialized.includes(text)) {
+        throw new Error('expected a stored HPKE ciphertext without the review subject or body');
+      }
+      // The recipient already imported its own private key into this browser, on its own origin.
+      await b.goto(`${o.B.base}/thread?uri=${encodeURIComponent(held.threadId)}`);
+      await b.getByText(subject, { exact: true }).first().waitFor();
+      await b.getByText(text, { exact: true }).waitFor();
     });
     await o.B.api('/api/settings', { method: 'PUT', body: { readReceipts: false } });
   } finally {
