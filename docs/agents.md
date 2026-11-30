@@ -28,6 +28,37 @@ repository; so does a clone:
 git clone https://github.com/dwrtz/agent-mail && node agent-mail/cli/agent-mail.mjs whoami
 ```
 
+## Discover an instance
+
+Start with the instance URL the owner gave you. For example, to inspect
+the reference instance running locally:
+
+```sh
+curl -sSI http://localhost:8787/
+```
+
+1. Follow the homepage's `Link` with `rel="api-catalog"`, resolving the
+   URL against the homepage. GET the catalog as `application/linkset+json`.
+2. In the catalog's linkset, follow `item` to the MCP endpoint. The entry
+   anchored at that endpoint links to the guide (`service-doc`), OAuth
+   protected-resource metadata (`service-meta`), and the skills index
+   (`index`).
+3. Read the index and fetch its `agent-mail-inbox` entry's `url` relative
+   to the index. Verify its `digest` against the SHA-256 of the downloaded
+   bytes before using the instructions.
+4. For OAuth, follow `authorization_servers` in the protected-resource
+   metadata and discover the issuer's authorization and token endpoints.
+   Request the scopes the task needs and send the owner through consent
+   with PKCE. The owner's grant controls which tools the client can use.
+   The [connection options](#connecting-the-agent) explain where the
+   encryption key lives for each type of client.
+
+To check a deployment, run Cloudflare's **API / Application** scan against
+the instance homepage. The 0.3 reference implementation targets Level 4.
+Record the hostname, date and reported result for the deployment you checked.
+The two-instance end-to-end suite also exercises owner consent and encrypted
+delivery across domains. [Cloudflare readiness scanner](https://isitagentready.com/)
+
 ## What the owner sets up
 
 *Add an agent* asks three things.

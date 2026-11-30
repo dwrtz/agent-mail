@@ -78,6 +78,18 @@ Two instances in the same Cloudflare zone can reach each other: a Worker's
 `fetch` to another Worker's Custom Domain works. A Worker fetching its own
 origin is routed internally to its own handler (see "Local delivery").
 
+## Public discovery (R21)
+
+Build catalog URLs from the configured instance origin. In the RFC 9727
+linkset, link the catalog to the MCP endpoint with `item`. The endpoint's
+entry links to its usage instructions with `service-doc` and to its OAuth
+protected-resource metadata with `service-meta`. Use the same entry to
+lead a client to the skills index, identifying its media type. The index
+and skill are static public resources. Derive the index digest from the
+same bytes the Worker serves so edits to the guide travel with their digest.
+Reserve exact public routes under `/.well-known/`. Keep private UI,
+mailboxes and account endpoints outside the crawler allowlist.
+
 ## Data model (`migrations/0001_init.sql`, then `migrations/0002_agents.sql`)
 
 `0001_init.sql`:
@@ -536,6 +548,10 @@ Contacts, Settings, with counts) and a compact top bar on mobile (brand, then a 
   over stdio.
 - `e2e/live.ts`: the same suites and UI pass against two deployed instances
   (`AM_A`, `AM_B` origins; `AM_PROBE` the probe key file).
+- R21 exercises a fresh client's public discovery, browser consent, sending
+  an encrypted review request to a second instance and recipient decryption.
+  The client learns the service URLs from responses. Account credentials,
+  recipient address and message text are test inputs.
 - The browser pass launches the Chromium that Playwright installed, or the
   binary named in `E2E_CHROMIUM`.
 

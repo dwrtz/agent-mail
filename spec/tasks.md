@@ -40,3 +40,7 @@ Work in this order. Finish each check before the next task.
 18. **Server-held key opt-in (R20).** The instance switch, the owner's box
     (Add an agent, consent screen), the wrapped key, `am:serverKeys`, the
     plain-text tools on `/mcp`. Check: T22.
+19. **Public discovery (R21).** Serve the catalog, inbox skill and index,
+    root discovery links, crawler rules and Content Signals. Verify GET,
+    HEAD and skill integrity, then run the two-instance OAuth-to-delivery
+    journey. On a deployed instance, record the Cloudflare readiness scan.

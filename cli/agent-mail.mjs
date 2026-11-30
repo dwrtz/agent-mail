@@ -14,6 +14,9 @@ import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync, lstatSync, realpathSync, mkdirSync } from "node:fs";
 import { basename, join, resolve, sep } from "node:path";
 
+// package.json
+var version = "0.3.0";
+
 // cli/src/mcp-client.ts
 var McpClient = class {
   constructor(url, token) {
@@ -41,7 +44,7 @@ var McpClient = class {
     return data.result;
   }
   async init() {
-    const r = await this.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "agent-mail-cli", version: "0.2.0" } });
+    const r = await this.rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "agent-mail-cli", version } });
     await fetch(this.url, { method: "POST", headers: this.headers(), body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
     return r;
   }
@@ -3752,7 +3755,7 @@ async function serveStdio(agent, filesDir = "agent-mail-files", input = process.
           return ok({
             protocolVersion: VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : VERSIONS[0],
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: "agent-mail", title: "Agent Mail", version: "0.2.0" },
+            serverInfo: { name: "agent-mail", title: "Agent Mail", version },
             instructions: INSTRUCTIONS
           });
         case "ping":
