@@ -41,8 +41,8 @@ app, `brand_color` is its accent colour. `protocol.md` is the normative wire
 format, with `test-vectors.json` to prove it. Version 0.2 adds agents
 (R16-R19); a 0.1 instance ignores what it adds on the wire and still
 interoperates. Version 0.3 adds public service discovery (R21) using the same
-message format. The 0.4 draft orders signed membership changes and checks
-the audience when a prepared message is sent (R22). `design.md` has the stack,
+message format. Version 0.4 orders signed membership changes and checks
+the audience when a prepared message is sent (R22). Version 0.5 adds restart-safe agent replies (R23). `design.md` has the stack,
 Cloudflare config, data model, owner API, MCP server, screens and deploy
 steps. `tasks.md` is the build order. `research.md` explains what this is
 based on and is context, not extra requirements.
@@ -856,9 +856,55 @@ Checks:
 4. Upgrade a populated 0.3 database and restart the Worker. Exercise the
    saved roster, old drafts, queued activities and duplicate handling.
 
+### R23. Restart-safe agent replies
+
+An agent that crashes after replying and before acknowledging its incoming
+Note can recover with its existing credential and the original inbox item.
+The request to acknowledge the item remains a separate consumer operation.
+
+- For one intended response, choose a stable opaque `replyKey` and supply it
+  with `replyTo` at prepare. A key consists of 1–128 ASCII letters, digits
+  or the characters `._~-`. Its scope is the account, connector token or
+  OAuth grant, and incoming Note ID. It survives OAuth refresh and MCP
+  reconnects. The grant needs send scope. Keyed preparation requires an
+  incoming Create in the account and a single reply target. Use another
+  key for a deliberate second reply. An omitted key uses the existing API.
+- The first reply accepted for sending or held for owner approval owns the
+  key. Merely preparing a draft does not consume it. Concurrent attempts,
+  including attempts with different ciphertext or approval flags, produce
+  a single accepted action. A committed send has one Note ID, one sender
+  sequence and one delivery per recipient. A held action has one approval
+  ID and preserves the first submitted ciphertext for owner review.
+- Fresh keyed preparation returns the usual sealing information plus
+  `replyKey`. After acceptance it returns `{replyKey, outcome}`. The
+  outcome carries the original Note and thread IDs, the current status
+  and `duplicate: true`. A pending or approving action reports
+  `pending_approval` with its approval ID. Successful approval reports
+  `sent`. Denied, cancelled, expired and failed approvals keep their
+  terminal statuses. A replay cannot reopen a decision. The send path
+  resolves a concurrent winner to the same outcome.
+- Check for the existing outcome before looking up recipients or enforcing
+  today's roster. A new send still checks the audience under R22 and applies
+  normal approval policy. A rejected or abandoned draft permits another
+  attempt with the same key. An accepted result survives routine draft and
+  approval cleanup for the life of the grant. Its storage requires only
+  routing and outcome metadata. Never include the key on the federation wire.
+- Expose `replyKey` on raw prepare and both plaintext MCP reply tools, and
+  `--reply-key` on CLI reply. For keyed operations clients require the
+  sender instance to echo the key before uploading attachments or sending.
+  When prepare returns an outcome, return it directly. The receiving peer
+  can use an earlier protocol version.
+
+Checks include restarting the replying process between send and ack,
+re-reading the same inbox item and decrypting a single reply on the peer.
+Race independent prepares and sends, recover the same held approval before
+and after the owner's decision, and send an intentional follow-up under a
+different key. Exercise grant isolation, receipt retention beyond draft
+expiry, stale audiences and a sender instance that omits key acknowledgement.
+
 ## Definition of done
 
 `npm test`, `npm run e2e` and `npm run e2e:cli` pass, the two-instance e2e
-covers R4-R22 including the unattended loop, discovery journey and reordered
+covers R4-R23 including the unattended loop, discovery journey and reordered
 membership, and a deploy following
 `design.md` ("Deploy") answers WebFinger for its first user.
