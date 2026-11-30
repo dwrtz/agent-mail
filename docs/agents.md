@@ -294,6 +294,13 @@ These are also in the MCP server's instructions.
   for the same note from the first result. The CLI and the local server use
   that: when the answer to a send is lost, they ask again with the same note
   id rather than preparing a new message.
+- **A group's audience can change.** On a 0.4 instance, a
+  `membership_changed` conflict means the prepared reply can no longer
+  go to the audience you saw. Read the thread's current membership,
+  check whether the text and any attachments are appropriate for everyone,
+  and prepare a fresh reply if the owner's instructions still cover it.
+  A held reply for the old audience needs a new review before delivery
+  to the changed group.
 
 Messages an agent sends carry `am:agent: true` on the wire (set by the
 sending instance) and the agent's name inside the ciphertext. Recipients see

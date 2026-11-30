@@ -10,6 +10,11 @@ actors, `am:copies` and `am:agent` on Notes. A 0.1 instance ignores them
 (unknown properties are ignored) and interoperates unchanged; a 0.2 instance
 must accept messages without them.
 
+Spec 0.4 adds optional `am:memberSince` to signed membership activities.
+The wire protocol identifier, encrypted Note and HPKE context stay at
+their existing versions. Section 4.2 defines how to process older peers'
+membership activities when the field is absent.
+
 Documents are JSON in ActivityStreams 2.0 compact form. Consumers read the
 properties as written here; no JSON-LD expansion is needed or done. Unknown
 properties are ignored. URLs are `https`. (A test-only var allows
@@ -270,6 +275,56 @@ only `am:encrypted` differs.
 includes the removed member. A member leaving sends `Remove` with
 `object` = `actor`. Only the creator (the actor before `/threads/` in the
 thread id) may Add, or Remove someone else.
+
+**Membership order (0.4).** The creator's `am:seq` on each `Add` or
+`Remove` orders its full `am:members` snapshot for that thread. Apply the
+highest such snapshot seen. A higher sequence on a `Create` still counts
+for gap reporting and has no effect on this comparison. Keep a late,
+previously unseen valid membership event as history under the normal
+inbox policy. Receiving an already accepted activity id again with a fresh
+valid signature acknowledges the duplicate without another change or queue item.
+
+On a creator's membership activity, `am:memberSince` is an object keyed
+by every actor URL in the resulting `am:members` list. Its value for each
+actor is the creator's sequence at that actor's latest admission. Initial
+members and members with no known admission have value zero. An explicit
+`Add` sets its subject's value to that activity's `am:seq`. Other entries
+retain their admission values across edits. A removed actor has no entry.
+For example, if Alice adds Carol at sequence 4 to her thread with Bob,
+the map contains Alice and Bob at 0 and Carol at 4. A later explicit
+re-add of Carol at sequence 9 gives Carol admission 9.
+
+On a **noncreator** member's `Remove` of themselves, `am:memberSince` is
+a single integer naming the admission the actor is leaving. Only the
+signer's membership can change. Remember that leave for its admission,
+even when deliveries arrive out of order. A creator snapshot listing that
+same admission cannot restore the actor. A later admission can. In the
+example, Carol's delayed leave naming 4 leaves admission 9 in force. A
+creator leaving their own thread sends a creator snapshot. If the first
+activity for a thread is a noncreator's self-leave, retain the leave as
+history without using its member list to establish the roster.
+
+Admission numbers are nonnegative JSON safe integers. In a creator's map,
+each value is at most the activity's `am:seq`. A supplied field with the
+wrong shape or invalid values is a malformed activity (400 `bad_activity`).
+On a self-leave the admission number can exceed the member's own
+`am:seq`, since the creator and member number their activities independently.
+With an older creator, carry forward the admission known for each actor.
+An explicit `Add` in a newly applied snapshot establishes its subject's
+admission. Use zero for an initial or unknown admission. An untagged full
+snapshot can list a person who previously left without saying whether
+they have rejoined. Keep the departure in effect until a current creator
+snapshot identifies a newer admission. An older explicit Add arriving
+after that ambiguous snapshot is retained as history. A newer tagged
+snapshot can establish the re-admission even when its subject is another
+member.
+
+Treat an untagged noncreator self-leave as applying to the currently known
+admission. A delayed leave from an older sender can therefore remove an
+actor who has since rejoined. Older receivers ignore the optional field
+and retain their existing ordering behavior.
+
+Worked wire examples are under `membership_order` in `test-vectors.json`.
 
 ### 4.3 Read (receipt, opt-in)
 

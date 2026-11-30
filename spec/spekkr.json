@@ -18,7 +18,7 @@
     "oauth",
     "approvals"
   ],
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": {
     "id": "dwrtz",
     "name": "David Wurtz"
@@ -61,15 +61,15 @@
   "files": [
     {
       "path": "spec.md",
-      "about": "Requirements R1-R21 with acceptance checks, including agent discovery from an instance URL."
+      "about": "Requirements R1-R22 with acceptance checks for discovery, ordered group membership and the audience of a reply."
     },
     {
       "path": "protocol.md",
-      "about": "The normative wire format: WebFinger, actors, RFC 9421 signatures, HPKE payloads, activities, error codes, doorbell, and the 0.2 additions (agent keys, copies, agent marker)."
+      "about": "The normative wire format for discovery, signed activities, HPKE, attachments, receipts, agent keys and ordered group membership."
     },
     {
       "path": "test-vectors.json",
-      "about": "Worked examples for every wire format element, including the 0.2 agent-key additions, plus RFC 9421, 9530 and 9180 vectors."
+      "about": "Worked examples for signed and encrypted mail, agent keys and ordered membership, plus RFC 9421, 9530 and 9180 vectors."
     },
     {
       "path": "design.md",
@@ -106,6 +106,11 @@
   },
   "lineage": {},
   "changelog": [
+    {
+      "version": "0.4.0",
+      "date": "2026-12-01",
+      "note": "Order creator-signed membership snapshots and associate a member's self-leave with its admission. Clients detect a changed audience when sending prepared or held replies. Existing peers continue to exchange encrypted Notes."
+    },
     {
       "version": "0.3.0",
       "date": "2026-11-30",

@@ -8,7 +8,7 @@ import { deriveSigningKey } from '../src/shared/keys';
 import { sealNote, openNote, x25519Public, encryptFile, HPKE_INFO, HPKE_IDS } from '../src/shared/e2ee';
 import { webfingerJrd, actorDocument, ACTIVITY_CONTEXT, ENCRYPTED_PLACEHOLDER } from '../src/shared/activity';
 
-const out: any = { about: 'agent-mail 0.1 test vectors, with the spec 0.2 additions under agent_keys. Byte strings are hex unless the field name ends in _b64url or the value is a header. All JSON bodies are the exact bytes sent (UTF-8, no trailing newline).' };
+const out: any = { about: 'agent-mail/0.1 test vectors, including agent_keys (spec 0.2) and membership_order (spec 0.4). Byte strings are hex unless the field name ends in _b64url or the value is a header. All JSON bodies are the exact bytes sent (UTF-8, no trailing newline).' };
 const seed = b64url(Uint8Array.from({ length: 32 }, (_, i) => i));
 const alice = deriveSigningKey(seed, 'alice', 1);
 out.signing_key_derivation = {
@@ -114,6 +114,27 @@ out.signed_get = { method: 'GET', target_uri: attUrl, headers: { 'Signature-Inpu
   expected: 'Valid at created+10 s with the public key above; the response is stored_bytes with Content-Digest equal to attachment.digest.' };
 const checkGet = await verifyRequest({ method: 'GET', url: attUrl, headers: { 'signature-input': g['signature-input'], signature: g.signature } }, { now: created + 10, requiredComponents: GET_COMPONENTS, lookupKey: async () => bobSig.publicKey });
 if (!checkGet) throw new Error('get');
+// Carol's leave and Alice's re-add use separate senders' sequence numbers.
+const carol = 'https://c.example/users/carol';
+const membershipActivity = { '@context': ACTIVITY_CONTEXT, target: thread, published: '2026-12-01T00:00:00Z' };
+const add = {
+  ...membershipActivity, id: `${A}/activities/00000000-0000-4000-8000-000000000004`,
+  type: 'Add', actor: A, object: carol, to: [B, carol], 'am:seq': 4,
+  'am:members': [A, B, carol], 'am:memberSince': { [A]: 0, [B]: 0, [carol]: 4 },
+};
+const leave = {
+  ...membershipActivity, id: `${carol}/activities/00000000-0000-4000-8000-000000000001`,
+  type: 'Remove', actor: carol, object: carol, to: [A, B], 'am:seq': 1,
+  'am:members': [A, B], 'am:memberSince': 4,
+};
+const readd = {
+  ...add, id: `${A}/activities/00000000-0000-4000-8000-000000000009`,
+  'am:seq': 9, 'am:memberSince': { [A]: 0, [B]: 0, [carol]: 9 },
+};
+out.membership_order = {
+  add, leave, readd,
+  expected: 'Bob receives add, readd, leave. Carol remains a member with admission 9. Her leave names admission 4 even though it arrived last.',
+};
 out.rfc_vectors = {
   note: 'Standard vectors from the RFCs that the reference implementation also passes.',
   rfc9530: { body_utf8: '{"hello": "world"}', 'Content-Digest': 'sha-256=:X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=:' },

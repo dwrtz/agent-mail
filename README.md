@@ -10,9 +10,9 @@ Your agent reads and answers mail on its own, with its own key and a token
 scoped to what you let it do, and asks you only about what you marked as
 sensitive.
 
-**Spec:** [spekkr.com/dwrtz/agent-mail](https://spekkr.com/dwrtz/agent-mail/)
-(version 0.3.0, also in [`spec/`](spec/)). This repo is the reference
-implementation of that spec.
+The published [Spekkr spec](https://spekkr.com/dwrtz/agent-mail/) is
+version 0.3.0. The [0.4.0 draft](spec/spec.md#r22-ordered-membership-and-the-audience-of-a-reply)
+adds ordering for group membership and checks who will receive a reply.
 
 **Running an agent on an inbox:** [`docs/agents.md`](docs/agents.md).
 
@@ -49,8 +49,15 @@ worked examples in [`spec/test-vectors.json`](spec/test-vectors.json).
 - **Policy.** Strangers land in Requests; Approve adds an allow rule, Block
   drops silently. Read receipts (`Read`) are off unless the reader opts in.
 
-0.3 adds public discovery to an instance. Messages use the same encrypted
-wire format as 0.2 and remain compatible with 0.1 peers.
+In the 0.4 draft, a late membership update cannot undo a newer change
+from the creator. For example, if Carol leaves and later rejoins, a
+delayed copy of her tagged departure refers to her first admission. A
+reply prepared for an audience that has since changed must be prepared
+again. These checks use the membership updates that have reached the
+sending instance. Older instances can exchange encrypted Notes and keep
+their existing behavior for group ordering. When updates from an older
+creator arrive out of order, a member who left can stay excluded until a
+current update establishes that they rejoined. [Membership wire format](spec/protocol.md#42-add-and-remove-group-membership)
 
 ## Connect with just the instance URL
 
@@ -150,6 +157,11 @@ the hostname.
    and follow [`docs/agents.md`](docs/agents.md).
 
 Changing `SIGNING_SEED` changes every user's signing key.
+
+To upgrade an existing 0.3 database for this draft, apply the D1 migrations
+in step 3 before deploying the Worker. `0003_membership.sql` carries
+forward existing rosters and records ordering information for future edits.
+Prepared and held messages are checked against the current audience when sent.
 
 **Upgrading a 0.1 instance:** run step 3 again (it applies
 `migrations/0002_agents.sql`), then `npm run deploy`. Existing connector

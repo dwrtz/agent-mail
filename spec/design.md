@@ -74,6 +74,14 @@ scopes, get the default ask list, and lose access to account
 administration; what each item's single 0.1 ack said is carried over to the
 owner and to every existing token.
 
+For the 0.4 upgrade, apply `0003_membership.sql` to the existing D1
+database before deploying the new Worker. The migration carries forward
+stored rosters and seeds the latest creator membership sequence from
+recorded membership events. Records from an older peer may identify a
+member's admission only through an explicit creator Add. Use zero when
+that history is unavailable. Previously prepared drafts still carry their
+audience in `drafts.members`.
+
 Two instances in the same Cloudflare zone can reach each other: a Worker's
 `fetch` to another Worker's Custom Domain works. A Worker fetching its own
 origin is routed internally to its own handler (see "Local delivery").
@@ -90,7 +98,7 @@ same bytes the Worker serves so edits to the guide travel with their digest.
 Reserve exact public routes under `/.well-known/`. Keep private UI,
 mailboxes and account endpoints outside the crawler allowlist.
 
-## Data model (`migrations/0001_init.sql`, then `migrations/0002_agents.sql`)
+## Data model
 
 `0001_init.sql`:
 
@@ -214,6 +222,20 @@ Create with the sender's own `am:encrypted` copy, encrypted to the sender's
 key with `aad = <Note id>\n<sender actor>`) and one `deliveries` row per
 recipient (the exact JSON body sent).
 
+**Membership ordering (R22).** Persist the creator's latest membership
+sequence, admission numbers and self-leaves with thread state. A signed
+creator update supersedes an older creator roster. A noncreator's leave
+suppresses that actor's specific admission across unrelated snapshots.
+The normal per-sender `seqs.last` includes Notes and remains the input to
+gap reporting. Serialize concurrent creator edits and commit their
+resulting roster, signed activity bodies and delivery records together.
+
+Check a prepared message's audience when refreshing a held draft and at
+the point where the send commits its delivery records. A check before key
+lookup alone leaves a window for a concurrent removal. A changed audience
+requires a fresh draft. A lookup of an already committed draft returns the
+stored success, including after a later removal.
+
 Doorbell bookkeeping: `doorbell_next_at` is the end of the current 30 s
 window; `doorbell_pending` is 1 while a delayed `{kind:"doorbell"}` queue
 message is waiting to ring at that time, so at most one is queued.
@@ -263,7 +285,7 @@ name = the owner, or a token with that scope (else 403
 | POST /api/tokens | owner | `{label,scopes?,ask?,serverKey?}` (scopes default to all three, ask to the default list; `serverKey: true` is the R20 opt-in) | `{token,id,scopes,ask}` (token shown once), plus `serverKeyId` after an opt-in; 403 `server_keys_disabled` |
 | DELETE /api/tokens/:id | owner | | `{}` |
 | PUT /api/rules, DELETE /api/rules?subject= | owner | `{subject,action}` | `{}` |
-| POST /api/approvals/:id/prepare | owner | | for a held message: `{noteId,threadId,seq,recipients:[{actor,handle,keyId,publicKey,alsoKeys}],self:{actor,keyId,publicKey,alsoKeys}}` with the recipients' keys looked up again |
+| POST /api/approvals/:id/prepare | owner | | for a held message: `{noteId,threadId,seq,recipients:[{actor,handle,keyId,publicKey,alsoKeys}],self:{actor,keyId,publicKey,alsoKeys}}` with the recipients' keys looked up again. A changed audience gives 409 `membership_changed` and a failed approval. |
 | POST /api/approvals/:id/approve | owner | for a held message `{payloads,selfPayload}`, sealed by the owner's client from the agent's copy (else 400 `reseal_required`); otherwise `{}` | `{id,status,result}`; 409 `already_decided`; 410 `approval_expired` |
 | POST /api/approvals/:id/deny | owner | | `{id,status:"denied",result:null}` |
 | GET /api/oauth/client | owner | the authorization request's query | `{clientId,name,redirectUri,redirectHost,state,scopes,defaultAsk,resource,serverKeys}`; 400 `invalid_request` |
@@ -281,7 +303,7 @@ name = the owner, or a token with that scope (else 403
 | POST /api/approvals/:id/cancel | any | | `{id,status:"cancelled"}` (a token: its own pending one) |
 | POST /api/outbox/prepare | send | `{to?:[...], replyTo?: noteId, threadId?: string}` | `{noteId,activityId,threadId,seq,members,recipients:[{actor,handle,keyId,publicKey,alsoKeys}],self:{actor,keyId,publicKey,alsoKeys},info,aadFormat,suite}` |
 | POST /api/attachments | send | raw bytes, `Content-Type: application/octet-stream` | `{url,size,digest}` |
-| POST /users/:handle/outbox | send, held? | `{noteId,payloads:[{recipient,keyId,enc,ct,copies?:[{keyId,enc,ct}]}],selfPayload:{keyId,enc,ct,copies?},attachments?:[{url,size,digest}],sensitive?}` | 202 `{status:"sent",noteId,threadId,deliveries:[{target,status}]}`; a repeat adds `duplicate:true` |
+| POST /users/:handle/outbox | send, held? | `{noteId,payloads:[{recipient,keyId,enc,ct,copies?:[{keyId,enc,ct}]}],selfPayload:{keyId,enc,ct,copies?},attachments?:[{url,size,digest}],sensitive?}` | 202 `{status:"sent",noteId,threadId,deliveries:[{target,status}]}`. A repeat adds `duplicate:true`. A stale audience gives 409 `membership_changed`. |
 | POST /api/requests/approve, /block | manage, held? | `{actor}` | `{moved}` / `{dropped}` |
 | POST /api/threads/members | manage, held? | `{uri, add?:[...], remove?:[...]}` (creator only, or remove self) | `{members}` |
 

@@ -44,3 +44,8 @@ Work in this order. Finish each check before the next task.
     root discovery links, crawler rules and Content Signals. Verify GET,
     HEAD and skill integrity, then run the two-instance OAuth-to-delivery
     journey. On a deployed instance, record the Cloudflare readiness scan.
+20. **Ordered group membership (R22).** Migrate existing rosters, handle
+    reordered creator snapshots and signed self-leaves, serialize creator
+    edits, and check a draft's audience when committing a send. Exercise
+    duplicates, legacy peers, re-admission, concurrent changes and held
+    replies against the two-instance harness.
