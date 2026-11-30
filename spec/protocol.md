@@ -15,6 +15,8 @@ The wire protocol identifier, encrypted Note and HPKE context stay at
 their existing versions. Section 4.2 defines how to process older peers'
 membership activities when the field is absent.
 
+Spec 0.5 adds a reply operation key to the sending instance’s API (R23). Peers continue to exchange the same encrypted Note and activity.
+
 Documents are JSON in ActivityStreams 2.0 compact form. Consumers read the
 properties as written here; no JSON-LD expansion is needed or done. Unknown
 properties are ignored. URLs are `https`. (A test-only var allows

@@ -21,9 +21,10 @@ Read
 
 Write
   send --to a@b[,c@d] [--subject S] [--attach FILE]... [--sensitive] TEXT
-  reply <noteId> [--attach FILE]... [--sensitive] TEXT
+  reply <noteId> [--reply-key KEY] [--attach FILE]... [--sensitive] TEXT
       Answers {"status":"sent"} or, when the owner must approve it first, {"status":"pending_approval"}.
       --sensitive asks the owner to look at this message before it goes out.
+      Reuse --reply-key with the same incoming note and agent grant to recover an accepted reply after a restart.
   approve <actor> | block <actor>  let a sender in, or drop them (may wait for the owner)
   members <threadId> [--add a@b]... [--remove a@b]...
   approvals [--pending]            what this agent asked the owner to approve, and how each ended
@@ -52,6 +53,20 @@ function flag(args: string[], name: string): boolean {
   return true;
 }
 
+const isReplyKeyFlag = (arg: string) => arg === '--reply-key' || arg.startsWith('--reply-key=');
+function takeReplyKey(args: string[]): string | undefined {
+  const i = args.findIndex(isReplyKeyFlag);
+  if (i < 0) return;
+  const separate = args[i] === '--reply-key';
+  const key = separate ? args[i + 1] : args[i].slice('--reply-key='.length);
+  if (!key || (separate && (key === '--attach' || key === '--sensitive' || isReplyKeyFlag(key)))) {
+    throw new Error('--reply-key requires one key');
+  }
+  args.splice(i, separate ? 2 : 1);
+  if (args.some(isReplyKeyFlag)) throw new Error('give --reply-key only once');
+  return key;
+}
+
 export async function main(argv: string[], env: Record<string, string | undefined> = process.env, log = (s: string) => console.log(s)): Promise<any> {
   const [cmd, ...args] = argv;
   if (!cmd || cmd === 'help' || cmd === '--help') { log(usage); return; }
@@ -74,15 +89,17 @@ export async function main(argv: string[], env: Record<string, string | undefine
       return print(await agent.thread(args[0], limit), true);
     }
     case 'send': {
+      if (args.some(isReplyKeyFlag)) throw new Error('use --reply-key with reply and its incoming Note ID');
       const to = arg(args, '--to')[0]?.split(',').map(s => s.trim()).filter(Boolean) ?? [];
       const subject = arg(args, '--subject')[0] ?? null;
       const attach = arg(args, '--attach', true), sensitive = flag(args, '--sensitive');
       return print(await agent.send({ to }, { subject, text: args.join(' '), attach, sensitive }));
     }
     case 'reply': {
+      const replyKey = takeReplyKey(args);
       const noteId = args.shift()!;
       const attach = arg(args, '--attach', true), sensitive = flag(args, '--sensitive');
-      return print(await agent.send({ replyTo: noteId }, { text: args.join(' '), attach, sensitive }));
+      return print(await agent.send({ replyTo: noteId, replyKey }, { text: args.join(' '), attach, sensitive }));
     }
     case 'requests': {
       const r = await mcp.tool('list_requests');

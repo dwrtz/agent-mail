@@ -149,10 +149,10 @@ export async function runSuite(c: Ctx): Promise<Result[]> {
     return `dropped ${bl.dropped} pending, new message 202 and stored nowhere`;
   });
 
-  let gUri = '';
+  let gUri = '', groupParent = '', groupReply = '';
   await t('T9', 'Group of 3: fan-out, approve, remove, not_member', async () => {
     const r = await encryptAndSend(A.apiTransport(), { to: [B.address, C.address] }, { subject: 'Group', text: 'Hi both' });
-    gUri = r.threadId;
+    gUri = r.threadId; groupParent = r.noteId;
     await waitFor('group fan-out', () => delivered(A, gUri, r.noteId, 2));
     // B allowed A already -> queue; C has never heard of A -> request
     const cReq = (await C.api('/api/requests')).items.find((x: any) => x.activity.object?.id === r.noteId);
@@ -213,7 +213,8 @@ export async function runSuite(c: Ctx): Promise<Result[]> {
     // Cover a prepared send, an unopened approval, and an approval already open in the browser.
     const pendingSend = await encryptAndSend({ ...B.apiTransport(), send: async body => body },
       { threadId: gUri }, { text: 'Agenda for the current members.' });
-    const held = await encryptAndSend(B.mcpTransport(), { threadId: gUri }, { text: 'Review with the current members.', sensitive: true });
+    const review = { replyTo: groupParent, replyKey: 'review' };
+    const held = await encryptAndSend(B.mcpTransport(), review, { text: 'Review with the current members.', sensitive: true });
     const opened = await encryptAndSend(B.mcpTransport(), { threadId: gUri }, { text: 'Already open for review.', sensitive: true });
     assert(held.status === 'pending_approval' && opened.status === 'pending_approval', 'the reviews should wait for the owner');
     const approval = (await B.api('/api/approvals?status=pending')).items.find((item: any) => item.id === opened.approvalId);
@@ -228,12 +229,15 @@ export async function runSuite(c: Ctx): Promise<Result[]> {
     assert(refresh.error === 'membership_changed', 'the old approval should require a fresh review');
     const failed = (await B.mcp.tool('list_approvals')).items.find((item: any) => item.id === held.approvalId);
     assert(failed?.status === 'failed' && failed.result.error === 'membership_changed', 'the agent should see why its review failed');
+    const replay = await B.mcp.tool('prepare_message', review);
+    assert(replay.outcome?.status === 'failed' && replay.outcome.noteId === held.noteId, 'a stale approval stays failed after restart');
     const decision = await B.api(`/api/approvals/${opened.approvalId}/approve`, { body: { payloads: reviewed.payloads, selfPayload: reviewed.selfPayload } });
     assert(decision.status === 'failed' && decision.result.error === 'membership_changed', 'a review already open must respect the changed membership');
     const history = await thread(B, gUri);
     assert(!history.some((item: any) => [pendingSend.noteId, held.noteId, opened.noteId].includes(item.activity.object?.id)), 'stale drafts must not enter sent history');
 
-    const fresh = await encryptAndSend(B.mcpTransport(), { threadId: gUri }, { text: 'Agenda for the remaining members.' });
+    const fresh = await encryptAndSend(B.mcpTransport(), { replyTo: groupParent, replyKey: 'updated-agenda' }, { text: 'Agenda for the remaining members.' });
+    groupReply = fresh.noteId;
     const outgoing = await waitFor('fresh B to A delivery', () => delivered(B, gUri, fresh.noteId, 1));
     assert(outgoing.deliveries.length === 1 && outgoing.deliveries[0].target === A.actor, 'B should encrypt and deliver only to A');
     const received = (await thread(A, gUri)).find((item: any) => item.activity.object?.id === fresh.noteId);
@@ -262,6 +266,9 @@ export async function runSuite(c: Ctx): Promise<Result[]> {
       assert(JSON.stringify([...expected].sort()) === JSON.stringify([...activity['am:members']].sort()), 'each emitted snapshot must include all preceding edits');
     }
     assert(expected.size === 2 && expected.has(A.actor) && expected.has(C.actor), 'final snapshot should contain A and C');
+    await waitFor('B sees its own removal', async () => !(await B.api('/api/threads')).find((t: any) => t.uri === gUri).members.includes(B.actor));
+    const replay = await B.mcp.tool('prepare_message', { replyTo: groupParent, replyKey: 'updated-agenda' });
+    assert(replay.outcome?.status === 'sent' && replay.outcome.noteId === groupReply, 'B recovers its committed reply after leaving the group');
     const again = await A.apiTransport().send(alreadySent);
     assert(again.duplicate === true && again.noteId === first.noteId, 'an already-committed send must retain its original result');
     const stored = await delivered(A, gUri, first.noteId, 1);

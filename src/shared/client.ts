@@ -19,19 +19,24 @@ export interface AgentFile { type: 'agent-mail-agent'; v: 1; url: string; token:
 
 interface KeyRef { keyId: string; publicKey: string }
 interface Target extends KeyRef { actor: string; alsoKeys?: KeyRef[] }
+export interface MessageTarget { to?: string[]; replyTo?: string; threadId?: string; replyKey?: string }
+export const replyKeySchema = {
+  type: 'string', pattern: '^[A-Za-z0-9._~-]{1,128}$',
+  description: 'Choose one key per intended reply to an incoming Note. Reuse it after a restart or a lost result. Use a different key for a deliberate follow-up.',
+};
 export interface Prepared {
-  noteId: string; threadId: string; seq: number;
+  noteId: string; threadId: string; seq: number; replyKey?: string;
   recipients: Target[];
   self: Target;
 }
 export interface Transport {
-  prepare(a: { to?: string[]; replyTo?: string; threadId?: string }): Promise<Prepared>;
+  prepare(a: MessageTarget): Promise<Prepared | { replyKey: string; outcome: Record<string, unknown> }>;
   upload(bytes: Uint8Array): Promise<{ url: string; size: number; digest: string }>;
   send(body: unknown): Promise<any>;
 }
 export interface OutFile { name: string; mediaType: string; bytes: Uint8Array }
 export interface OutMessage {
-  subject?: string | null; text: string; files?: OutFile[];
+  subject?: string | null; text: string; files?: OutFile[] | (() => OutFile[]);
   /** The agent's name, when an agent writes the message. */
   agentName?: string;
   /** Ask the owner to approve this message before it is delivered. */
@@ -46,11 +51,19 @@ async function sealFor(t: Target, noteId: string, payload: NotePayload) {
   return { recipient: t.actor, keyId: t.keyId, ...main, ...(copies.length ? { copies } : {}) };
 }
 
-export async function encryptAndSend(t: Transport, target: { to?: string[]; replyTo?: string; threadId?: string }, msg: OutMessage) {
+export async function encryptAndSend(t: Transport, target: MessageTarget, msg: OutMessage) {
   const p = await t.prepare(target);
+  if (target.replyKey !== undefined && p.replyKey !== target.replyKey) {
+    throw new Error('The sender instance did not acknowledge the requested replyKey. A keyed reply requires a compatible sender instance.');
+  }
+  if ('outcome' in p) {
+    if (target.replyKey === undefined) throw new Error('Unexpected reply outcome for an unkeyed message');
+    return p.outcome;
+  }
   const attachments: NotePayload['attachments'] = [];
   const refs: { url: string; size: number; digest: string }[] = [];
-  for (const f of msg.files ?? []) {
+  const files = typeof msg.files === 'function' ? msg.files() : msg.files ?? [];
+  for (const f of files) {
     const e = await encryptFile(f.bytes);
     const up = await t.upload(e.stored);
     refs.push(up);

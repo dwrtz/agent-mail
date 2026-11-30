@@ -301,7 +301,7 @@ name = the owner, or a token with that scope (else 403
 | POST /api/attachments/fetch | read | `{url,size,digest}` | bytes |
 | GET /api/approvals?status= | any | `recent` (default: pending, or made in the last 7 days) or `pending` | `{items:[{id,agent,kind,reason,status,subject,createdAt,decidedAt,expiresAt,result}]}`; the owner sees every agent's and, for a pending send, `activity` (the sender's own ciphertext, to decrypt and show); a token sees its own |
 | POST /api/approvals/:id/cancel | any | | `{id,status:"cancelled"}` (a token: its own pending one) |
-| POST /api/outbox/prepare | send | `{to?:[...], replyTo?: noteId, threadId?: string}` | `{noteId,activityId,threadId,seq,members,recipients:[{actor,handle,keyId,publicKey,alsoKeys}],self:{actor,keyId,publicKey,alsoKeys},info,aadFormat,suite}` |
+| POST /api/outbox/prepare | send | `{to?:[...], replyTo?: noteId, threadId?: string, replyKey?: string}` | `{noteId,activityId,threadId,seq,members,recipients:[{actor,handle,keyId,publicKey,alsoKeys}],self:{actor,keyId,publicKey,alsoKeys},info,aadFormat,suite,replyKey?}` or `{replyKey,outcome}` (R23) |
 | POST /api/attachments | send | raw bytes, `Content-Type: application/octet-stream` | `{url,size,digest}` |
 | POST /users/:handle/outbox | send, held? | `{noteId,payloads:[{recipient,keyId,enc,ct,copies?:[{keyId,enc,ct}]}],selfPayload:{keyId,enc,ct,copies?},attachments?:[{url,size,digest}],sensitive?}` | 202 `{status:"sent",noteId,threadId,deliveries:[{target,status}]}`. A repeat adds `duplicate:true`. A stale audience gives 409 `membership_changed`. |
 | POST /api/requests/approve, /block | manage, held? | `{actor}` | `{moved}` / `{dropped}` |
@@ -342,7 +342,7 @@ a failed tool is `{"content":[{"type":"text","text":"{\"error\":...}"}],"isError
 | `get_message` | read | `{noteId}` | `{id,direction,type,actor,thread,activity,published,readAt}` |
 | `mark_read` | read | `{noteIds: string[]}` | `{marked, receiptsSent}` |
 | `fetch_attachment` | read | `{url,size,digest}` | `{base64}` (stored, still encrypted; max 5 MiB here) |
-| `prepare_message` | send | `{to?: string[], replyTo?: string, threadId?: string}` | as prepare |
+| `prepare_message` | send | `{to?: string[], replyTo?: string, threadId?: string, replyKey?: string}` | as prepare |
 | `upload_attachment` | send | `{base64}` (already encrypted; max 5 MiB here) | `{url,size,digest}` |
 | `send_message` | send, held? | `{noteId, payloads, selfPayload, attachments?, sensitive?}` | as outbox POST |
 | `approve` / `block` | manage, held? | `{actor}` | `{moved}` / `{dropped}` |
@@ -356,7 +356,7 @@ instead, and can call only those: `whoami` (adds `serverDecrypts: true`),
 {upTo?, cursors?}`, `list_threads {limit?}`, `read_thread {threadId,
 limit?}`, `list_requests {limit?}`, `get_attachment {noteId, index?}` →
 `{name, mediaType, size, base64}` (at most 1 MiB), `mark_read`,
-`reply {noteId, text, sensitive?}`, `send {to? | threadId?, subject?, text,
+`reply {noteId, text, sensitive?, replyKey?}`, `send {to? | threadId?, subject?, text,
 sensitive?}`, `approve_sender`, `block_sender`, `list_approvals
 {pendingOnly?}`, `cancel_approval {id}`. Inputs, outputs and the `message`
 shape are those of the local MCP server below; its `instructions` say that
@@ -448,7 +448,7 @@ and returning plain text, listed only when the token's scopes allow:
 | `list_requests` | read | | `{requests:[message]}` |
 | `save_attachment` | read | `{noteId, index?, path}` | `{saved, name, bytes}` |
 | `mark_read` | read | `{noteIds}` | `{marked, receiptsSent}` |
-| `reply` | send | `{noteId, text, attach?: paths, sensitive?}` | as the outbox POST |
+| `reply` | send | `{noteId, text, attach?: paths, sensitive?, replyKey?}` | as the outbox POST |
 | `send` | send | `{to? | threadId?, subject?, text, attach?, sensitive?}` | as the outbox POST |
 | `approve_sender` / `block_sender` | manage | `{actor}` | as the remote tools |
 | `list_approvals` | any | `{pendingOnly?}` | as the remote tool |
@@ -604,3 +604,18 @@ run on the deployed pair.
   setup.
 - The reference deployment used D1, R2 and Queues on an account that
   already had Queues available; no other paid features are used.
+
+
+### Reply receipts (R23)
+
+The sending instance keeps a unique receipt for the grant, incoming Note and
+operation key. A prepared draft binds those identifiers to its grant. Enforce
+the binding again when it is submitted. Record the receipt in the transaction
+that commits the send or creates the approval. A concurrent loser recovers
+the winning receipt. Approval decisions and delivery update that same outcome.
+Retain the receipt through draft and approval cleanup and release it when the
+grant ends. Existing drafts have no reply key and migrate in place.
+
+For example, after an agent restarts, it can repeat
+`agent-mail reply <incoming-note-id> --reply-key initial-answer "I’ll review it."`
+and acknowledge the original cursor after recovering the result.

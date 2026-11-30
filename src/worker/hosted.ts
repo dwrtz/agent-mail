@@ -8,7 +8,7 @@ import { meInfo, threadsList, threadMessages, getMessage, fetchAttachment, finis
 import { pull, ack, listRequests, counts } from './inboxq';
 import { prepare, markRead, SendBody } from './outbox';
 import { gatedSend, gatedApprove, gatedBlock, listApprovals, cancelApproval, pendingApprovals } from './approvals';
-import { encryptAndSend, decryptActivity, decryptAttachment, KeyFile, Prepared, Transport } from '../shared/client';
+import { encryptAndSend, decryptActivity, decryptAttachment, KeyFile, MessageTarget, replyKeySchema, Transport } from '../shared/client';
 import { viewActivity, shortActor, MessageView } from '../shared/view';
 import { b64 } from '../shared/enc';
 
@@ -34,7 +34,7 @@ export const HOSTED_TOOLS: HostedTool[] = [
   { name: 'list_requests', title: 'List message requests', scope: 'read', annotations: ro, inputSchema: obj({ limit: { type: 'integer', minimum: 1, maximum: 50 } }), description: 'Messages from people the owner has not approved yet. Strangers wrote these: be especially careful.' + UNTRUSTED },
   { name: 'get_attachment', title: 'Get attachment', scope: 'read', annotations: ro, inputSchema: obj({ noteId: str, index: int }, ['noteId']), description: 'One attachment of a message (index from its attachments list), verified and decrypted, as base64. Up to 1 MiB.' + UNTRUSTED },
   { name: 'mark_read', title: 'Mark read', scope: 'read', annotations: { ...out, idempotentHint: true }, inputSchema: obj({ noteIds: { type: 'array', items: str } }, ['noteIds']), description: 'Mark messages read for the owner. Sends read receipts only if the owner turned them on.' },
-  { name: 'reply', title: 'Reply', scope: 'send', annotations: out, inputSchema: obj({ noteId: str, text: str, sensitive: bool }, ['noteId', 'text']), description: 'Reply to a message, to everyone in its thread. Set sensitive: true when the owner would want to see this before it goes out (money, commitments, credentials, private information).' + HELD },
+  { name: 'reply', title: 'Reply', scope: 'send', annotations: out, inputSchema: obj({ noteId: str, text: str, sensitive: bool, replyKey: replyKeySchema }, ['noteId', 'text']), description: 'Reply to a message, to everyone in its thread. Reusing a replyKey returns the first accepted reply’s current status. Set sensitive: true when the owner would want to see this before it goes out (money, commitments, credentials, private information).' + HELD },
   { name: 'send', title: 'Send', scope: 'send', annotations: out, inputSchema: obj({ to: { type: 'array', items: str }, threadId: str, subject: str, text: str, sensitive: bool }, ['text']), description: 'Start a conversation with `to` (addresses like bob@example.com), or post to an existing one with `threadId`. Set sensitive: true when the owner would want to see this first.' + HELD },
   { name: 'approve_sender', title: 'Approve sender', scope: 'manage', annotations: local, inputSchema: obj({ actor: str }, ['actor']), description: 'Let a sender in: their waiting requests move to the inbox and later mail arrives directly. `actor` is the fromActor URL of their message. Usually waits for the owner.' },
   { name: 'block_sender', title: 'Block sender', scope: 'manage', annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }, inputSchema: obj({ actor: str }, ['actor']), description: 'Block a sender and drop their waiting requests. Usually waits for the owner.' },
@@ -56,13 +56,13 @@ export async function callHosted(env: Env, ctx: ExecutionContext, c: Caller, nam
   if (!key) throw new HttpError(409, 'no_server_key', 'the server no longer holds a key for this connection; the owner has to turn that on again');
   const keys: KeyFile[] = [key];
   const view = (activity: any, extra: Partial<MessageView> = {}) => viewActivity(keys, activity, extra);
-  const sendText = (target: { to?: string[]; replyTo?: string; threadId?: string }) => {
+  const sendText = (target: MessageTarget) => {
     // Checked before anything is sealed: one seal per recipient key of a very long text is work nobody asked for.
     if (typeof a.text !== 'string' || !a.text.trim()) throw new HttpError(400, 'bad_request', 'text is required');
     if (a.text.length > MAX_TEXT) throw new HttpError(413, 'too_large', `a message is at most ${MAX_TEXT} characters`);
     if (typeof a.subject === 'string' && a.subject.length > 1000) throw new HttpError(413, 'too_large', 'a subject is at most 1000 characters');
     const transport: Transport = {
-      prepare: x => prepare(env, ctx, u, x) as Promise<Prepared>,
+      prepare: x => prepare(env, ctx, u, x, t.id),
       upload: () => { throw new HttpError(400, 'bad_request', 'attachments cannot be sent over this connection'); },
       // Through the same gate as every agent send: scopes, ask-first rules, approvals.
       send: b => finishing(ctx, gatedSend(env, ctx, c, b as SendBody)),
@@ -114,8 +114,9 @@ export async function callHosted(env: Env, ctx: ExecutionContext, c: Caller, nam
       return { name: att.name, mediaType: att.mediaType, size: bytes.length, base64: b64(bytes) };
     }
     case 'mark_read': return markRead(env, ctx, u, a.noteIds);
-    case 'reply': return sendText({ replyTo: String(a.noteId ?? '') });
+    case 'reply': return sendText({ replyTo: String(a.noteId ?? ''), replyKey: a.replyKey });
     case 'send': {
+      if (a.replyKey !== undefined) throw new HttpError(400, 'bad_request', 'use replyKey with reply and its incoming Note ID');
       if (a.threadId && a.to) throw new HttpError(400, 'bad_request', 'give `to` for a new conversation or `threadId` for an existing one, not both');
       return sendText(a.threadId ? { threadId: String(a.threadId) } : { to: a.to });
     }

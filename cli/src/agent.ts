@@ -3,7 +3,7 @@
 import { readFileSync, writeFileSync, lstatSync, realpathSync, mkdirSync } from 'node:fs';
 import { basename, join, resolve, sep } from 'node:path';
 import { McpClient } from './mcp-client';
-import { checkKeyFile, encryptAndSend, decryptActivity, decryptAttachment, Transport, KeyFile, OutFile } from '../../src/shared/client';
+import { checkKeyFile, encryptAndSend, decryptActivity, decryptAttachment, Transport, KeyFile, MessageTarget, OutFile } from '../../src/shared/client';
 import { unb64 } from '../../src/shared/enc';
 import { MessageView, Counts, shortActor, viewActivity } from '../../src/shared/view';
 
@@ -95,17 +95,19 @@ export class Agent {
       },
     };
   }
-  files(paths: string[]): OutFile[] {
-    return paths.map(p => {
+  files(paths: string[], dir?: string): OutFile[] {
+    return paths.map(path => {
+      const p = dir === undefined ? path : insideDir(dir, path);
       const bytes = new Uint8Array(readFileSync(p));
       // A key file or agent file is never mail. Refusing here covers the commands and the local MCP server alike.
       if (bytes.length < 65536 && /"type"\s*:\s*"agent-mail-(key|agent)"/.test(new TextDecoder().decode(bytes))) throw new Error(`${basename(p)} is an Agent Mail key or agent file; it is not sent`);
       return { name: basename(p), mediaType: 'application/octet-stream', bytes };
     });
   }
-  /** Encrypts to every recipient key (and their agents' keys) and sends. The answer is `sent` or `pending_approval`. */
-  send(target: { to?: string[]; replyTo?: string; threadId?: string }, msg: { subject?: string | null; text: string; attach?: string[]; sensitive?: boolean }) {
-    return encryptAndSend(this.transport(), target, { subject: msg.subject, text: msg.text, files: this.files(msg.attach ?? []), sensitive: msg.sensitive, agentName: this.cfg.name });
+  /** A keyed retry can recover its outcome even if its original attachments are gone. */
+  send(target: MessageTarget, msg: { subject?: string | null; text: string; attach?: string[]; sensitive?: boolean }, filesDir?: string) {
+    const files = () => this.files(msg.attach ?? [], filesDir);
+    return encryptAndSend(this.transport(), target, { subject: msg.subject, text: msg.text, files: target.replyKey === undefined ? files() : files, sensitive: msg.sensitive, agentName: this.cfg.name });
   }
 
   async decrypt(activity: any) { try { return await decryptActivity(this.cfg.keys, activity); } catch (e) { return { error: (e as Error).message }; } }

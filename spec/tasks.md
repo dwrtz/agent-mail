@@ -49,3 +49,6 @@ Work in this order. Finish each check before the next task.
     edits, and check a draft's audience when committing a send. Exercise
     duplicates, legacy peers, re-admission, concurrent changes and held
     replies against the two-instance harness.
+21. **Restart-safe replies (R23).** Add a durable reply receipt, expose keyed
+    prepare and replay to agents, and exercise process restart, concurrent
+    submissions and owner approval across the normal message entry points.

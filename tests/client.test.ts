@@ -1,8 +1,10 @@
 // Client-side sealing to several keys (R18): the owner's key plus each agent's client key.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { encryptAndSend, decryptActivity, newKeyFile, resealHeld, Prepared, Transport } from '../src/shared/client';
 import { sealNote } from '../src/shared/e2ee';
 import { unb64url } from '../src/shared/enc';
+import { Agent } from '../cli/src/agent';
+import { main } from '../cli/src/cli';
 
 const bob = 'https://b.example/users/bob', alice = 'https://a.example/users/alice';
 const key = (actor: string, n: number) => newKeyFile('x@example', actor, `${actor}#enc-${n}`);
@@ -42,6 +44,71 @@ describe('sealing to client keys', () => {
     expect((await decryptActivity([bobMain], f.toBob())).agent).toBeUndefined();
     await encryptAndSend(f.t, { to: ['bob@b.example'] }, { text: 'careful', sensitive: true });
     expect(f.body().sensitive).toBe(true);
+  });
+
+  it('seals a fresh keyed reply and keeps the reply key out of its payload and send body', async () => {
+    const target = { replyTo: `${bob}/notes/1`, replyKey: 'initial' };
+    const f = fake({ ...prepared, replyKey: target.replyKey });
+    const prepare = vi.spyOn(f.t, 'prepare');
+    const result = await encryptAndSend(f.t, target, { text: 'Friday works.' });
+    expect(prepare).toHaveBeenCalledWith(target);
+    expect(result).toEqual({ status: 'sent' });
+    expect(f.body()).not.toHaveProperty('replyKey');
+    expect(await decryptActivity([bobMain], f.toBob())).toEqual({
+      v: 1, summary: null, content: 'Friday works.', attachments: [],
+    });
+  });
+
+  it.each([
+    ['missing acknowledgement', prepared],
+    ['different acknowledgement', { ...prepared, replyKey: 'other' }],
+    ['different acknowledgement on a replay', { replyKey: 'other', outcome: { status: 'sent' } }],
+  ] as const)('stops before reading files, uploading or sending on %s', async (_label, response) => {
+    const f = fake(prepared);
+    const files = vi.fn(() => []), upload = vi.spyOn(f.t, 'upload'), send = vi.spyOn(f.t, 'send');
+    f.t.prepare = async () => response;
+    await expect(encryptAndSend(f.t, { replyTo: `${bob}/notes/1`, replyKey: 'initial' }, { text: 'hello', files })).rejects.toThrow(/acknowledge the requested replyKey/);
+    expect(files).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('returns the previous outcome directly, even when the retry has different text or a missing file', async () => {
+    const target = { replyTo: `${bob}/notes/1`, replyKey: 'initial' };
+    const outcome = { noteId: prepared.noteId, threadId: prepared.threadId, status: 'pending_approval', approvalId: 42, duplicate: true };
+    const prepare = vi.fn(async () => ({ replyKey: 'initial', outcome }));
+    const files = vi.fn(() => { throw new Error('file no longer exists'); });
+    const upload = vi.fn(async () => { throw new Error('unexpected upload'); });
+    const send = vi.fn(async () => { throw new Error('unexpected send'); });
+    expect(await encryptAndSend({ prepare, upload, send }, target, { text: 'Different text', files })).toBe(outcome);
+    expect(prepare).toHaveBeenCalledWith(target);
+    expect(files).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('CLI reply forwards --reply-key and recovers without opening its original file', async () => {
+    const target = { replyTo: `${bob}/notes/incoming`, replyKey: 'initial' };
+    const outcome = { status: 'sent', duplicate: true, noteId: prepared.noteId, threadId: prepared.threadId };
+    const mcp = vi.spyOn(Agent.prototype, 'connect').mockImplementation(async function (this: Agent) { return this; });
+    const transport = fake(prepared).t;
+    const prepare = vi.spyOn(transport, 'prepare').mockResolvedValue({ replyKey: target.replyKey, outcome });
+    const transportFor = vi.spyOn(Agent.prototype, 'transport').mockReturnValue(transport);
+    try {
+      const env = { AGENT_MAIL_URL: 'https://sender.example', AGENT_MAIL_TOKEN: 'test' };
+      const print = vi.fn();
+      const result = await main(['reply', target.replyTo, '--reply-key', target.replyKey, '--attach', '/missing-original-file', 'Friday works.'], env, print);
+      expect(prepare).toHaveBeenCalledWith(target);
+      expect(result).toEqual(outcome);
+      expect(print).toHaveBeenCalledWith(JSON.stringify(outcome));
+      expect(await main(['reply', target.replyTo, '--reply-key=initial', 'Friday works.'], env, print)).toEqual(outcome);
+      await expect(main(['reply', target.replyTo, '--reply-key', '--sensitive', 'Friday works.'], env, print)).rejects.toThrow('--reply-key requires one key');
+      await expect(main(['send', '--to', 'alice@example.com', '--reply-key', 'initial', 'Friday works.'], env, print)).rejects.toThrow('use --reply-key with reply');
+      expect(prepare).toHaveBeenCalledTimes(2);
+    } finally {
+      mcp.mockRestore();
+      transportFor.mockRestore();
+    }
   });
 
   it('a copy sealed for one recipient does not open as another (aad binds the recipient)', async () => {

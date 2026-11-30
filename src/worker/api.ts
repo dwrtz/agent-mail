@@ -215,7 +215,7 @@ export async function ownerApi(req: Request, env: Env, ctx: ExecutionContext, c:
   }
 
   // ---- sending ----
-  if (path === '/api/outbox/prepare' && m === 'POST') { can('send'); return json(await prepare(env, ctx, u, await body(req))); }
+  if (path === '/api/outbox/prepare' && m === 'POST') { can('send'); return json(await prepare(env, ctx, u, await body(req), c.token?.id)); }
   if (path === '/api/attachments' && m === 'POST') { can('send'); return json(await uploadAttachment(env, u, new Uint8Array(await sized(req)))); }
 
   // ---- managing: an agent's call may be held for the owner (R16) ----

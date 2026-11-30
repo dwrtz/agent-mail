@@ -6,6 +6,7 @@ import { pull, ack, listRequests, counts } from './inboxq';
 import { prepare, markRead } from './outbox';
 import { gatedSend, gatedApprove, gatedBlock, gatedMembers, listApprovals, cancelApproval, pendingApprovals } from './approvals';
 import { b64, unb64 } from '../shared/enc';
+import { replyKeySchema } from '../shared/client';
 import { HOSTED_TOOLS, HOSTED_INSTRUCTIONS, callHosted } from './hosted';
 import settings from '../../spekkr.inputs.json';
 import { version } from '../../package.json';
@@ -33,7 +34,7 @@ const TOOLS: Tool[] = [
   { name: 'get_message', title: 'Get message', scope: 'read', annotations: ro, description: 'One stored message by its Note id (encrypted).', inputSchema: obj({ noteId: str }, ['noteId']) },
   { name: 'mark_read', title: 'Mark read', scope: 'read', annotations: { ...out, idempotentHint: true }, description: 'Mark messages read; sends Read receipts only if the owner turned them on.', inputSchema: obj({ noteIds: { type: 'array', items: str } }, ['noteIds']) },
   { name: 'fetch_attachment', title: 'Fetch attachment', scope: 'read', annotations: ro, description: 'Fetch an attachment (still encrypted) after checking its size and digest. Max 5 MiB here.', inputSchema: obj({ url: str, size: int, digest: str }, ['url', 'size', 'digest']) },
-  { name: 'prepare_message', title: 'Prepare message', scope: 'send', annotations: local, description: 'Step 1 of sending: give `to` (handles like bob@example.com) for a new thread, `replyTo` (a Note id) to reply, or `threadId`. Returns the note id and, per recipient, the key to encrypt to plus `alsoKeys` to seal copies to (HPKE, info and aad as given).', inputSchema: obj({ to: { type: 'array', items: str }, replyTo: str, threadId: str }) },
+  { name: 'prepare_message', title: 'Prepare message', scope: 'send', annotations: local, description: 'Step 1 of sending: give `to` (handles like bob@example.com) for a new thread, `replyTo` (a Note id) to reply, or `threadId`. For restart-safe replies, reuse replyKey with the same incoming replyTo. An accepted operation returns {replyKey,outcome}; use that result directly. Fresh preparation returns the note id and, per recipient, the key to encrypt to plus `alsoKeys` to seal copies to (HPKE, info and aad as given).', inputSchema: obj({ to: { type: 'array', items: str }, replyTo: str, threadId: str, replyKey: replyKeySchema }) },
   { name: 'upload_attachment', title: 'Upload attachment', scope: 'send', annotations: local, description: 'Upload one file you already encrypted (AES-256-GCM, ciphertext then tag) as base64. Max 5 MiB here. Returns url, size and digest for send_message.', inputSchema: obj({ base64: str }, ['base64']) },
   { name: 'send_message', title: 'Send message', scope: 'send', annotations: { ...out, idempotentHint: true }, description: 'Step 2 of sending: one HPKE payload per recipient plus selfPayload (to your own key), each with optional `copies` for alsoKeys. Signs and delivers. Answers {status:"sent"} or, when the owner must approve it first, {status:"pending_approval"}. Calling it again for the same noteId never sends twice. Set sensitive: true to ask the owner to look before it goes out.', inputSchema: obj({ noteId: str, payloads: { type: 'array', items: payload }, selfPayload: payload, attachments: { type: 'array', items: obj({ url: str, size: int, digest: str }, ['url', 'size', 'digest']) }, sensitive: bool }, ['noteId', 'payloads', 'selfPayload']) },
   { name: 'approve', title: 'Approve sender', scope: 'manage', annotations: local, description: 'Allow a sender and move their pending requests into the inbox queue. May be held for the owner.', inputSchema: obj({ actor: str }, ['actor']) },
@@ -73,7 +74,7 @@ async function callTool(env: Env, ctx: ExecutionContext, c: Caller, name: string
       if (a.size > 5 * 1024 * 1024) throw new HttpError(413, 'too_large', 'use POST /api/attachments/fetch for files over 5 MiB');
       return { base64: b64(await fetchAttachment(env, ctx, u, a)) };
     }
-    case 'prepare_message': return prepare(env, ctx, u, a);
+    case 'prepare_message': return prepare(env, ctx, u, a, c.token?.id);
     case 'upload_attachment': {
       if (typeof a.base64 !== 'string' || a.base64.length > 7_000_000) throw new HttpError(413, 'too_large', 'use POST /api/attachments for files over 5 MiB');
       let bytes: Uint8Array;
