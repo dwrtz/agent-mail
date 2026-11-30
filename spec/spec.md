@@ -40,7 +40,8 @@ Read `spekkr.inputs.json` first: `app_name` is the product name in the web
 app, `brand_color` is its accent colour. `protocol.md` is the normative wire
 format, with `test-vectors.json` to prove it. Version 0.2 adds agents
 (R16-R19); a 0.1 instance ignores what it adds on the wire and still
-interoperates. `design.md` has the stack,
+interoperates. Version 0.3 adds public service discovery (R21) using the same
+message format. `design.md` has the stack,
 Cloudflare config, data model, owner API, MCP server, screens and deploy
 steps. `tasks.md` is the build order. `research.md` explains what this is
 based on and is context, not extra requirements.
@@ -53,7 +54,7 @@ based on and is context, not extra requirements.
   own, short and plain.
 - Icons are inline SVG or text. No images or fonts are copied from anywhere.
 
-## Out of scope for 0.2
+## Out of scope
 
 - Plaintext (unencrypted) messages and the draft-cavage HTTP signature
   compatibility mode. Every message is encrypted; every request is signed
@@ -678,7 +679,7 @@ by the owner does not.
   is, how to authenticate, that message text is encrypted, and how another
   instance reaches an address here. `GET /` with `Accept: text/markdown`
   (and not `text/html`) returns the same text as `text/markdown`.
-  **`/robots.txt`** allows `/` and `/llms.txt` only.
+  **`/robots.txt`** declares the crawl policy for the discovery resources in R21.
 
 Check: `npm run e2e:cli` drives the commands, `watch --once` and the local
 MCP server over stdio (initialize, tools, read, reply, wait; a path outside
@@ -754,8 +755,51 @@ plain-text tools and one without it the ciphertext tools; revoking removes
 the key and the statement, and so does an OAuth grant that ends because its
 refresh token was used twice.
 
+### R21. Discover and connect to an instance from its URL
+
+- A client starting at the homepage can follow HTTP `Link` headers from
+  either the HTML or Markdown representation to the public guide
+  (`describedby`) and the RFC 9727 catalog (`api-catalog`). Send these links
+  on GET and HEAD and keep `Vary: Accept`.
+- Serve `/.well-known/api-catalog` in RFC 9264 JSON linkset format, media
+  type `application/linkset+json` with the RFC 9727 profile. GET links to
+  this instance's Streamable HTTP MCP endpoint, its public usage guide and
+  the existing OAuth protected-resource metadata. Include a link to the
+  skills index. Use absolute catalog URLs built from the configured public
+  origin. HEAD advertises the catalog in a Link header and has an empty body.
+- Publish an Agent Skills Discovery v0.2.0 index at
+  `/.well-known/agent-skills/index.json`. Its one `skill-md` entry names
+  `agent-mail-inbox`, links to `agent-mail-inbox/SKILL.md` under the index
+  directory, and gives the SHA-256 digest of the exact served bytes
+  (`sha256:` followed by lowercase hex). Name and description match the
+  Markdown's YAML frontmatter. The skill explains scoped consent, local key
+  custody, the separate hosted-key opt-in, and how to handle a pending
+  approval and acknowledge completed work.
+- Serve the catalog, index and skill anonymously for GET and HEAD, with
+  appropriate media types and public cross-origin read access. Discovery
+  describes the service. It contains no account or mailbox data. An
+  unauthenticated call to MCP still gets its OAuth challenge (R17).
+- The reference crawl policy allows the homepage, guide, catalog, skill
+  resources and public OAuth metadata to be discovered. Use exact public
+  paths with a default disallow, named AI crawler rules and Content Signals
+  (`search=yes, ai-input=yes, ai-train=no`) for the public documentation.
+  Training crawlers are disallowed. Authorization for mail is enforced on
+  its existing routes.
+
+Check the catalog and index over HTTP, verify the skill digest independently,
+and check that both homepage representations advertise the catalog. In a
+two-instance test, give a fresh client only its instance origin for service
+discovery. Follow the advertised links and OAuth metadata to request owner
+consent with PKCE. Through the discovered MCP endpoint, prepare and send
+a locally encrypted review request to a supplied address on the other
+instance. Exercise owner approval, verify that the stored Note contains
+ciphertext, and decrypt and check its contents on the recipient's client.
+Use the same journey in the deployed test harness. Evaluate a deployed
+instance with Cloudflare's API / Application readiness profile, targeting
+Level 4. Record the hostname, date, and result when a live scan is run.
+
 ## Definition of done
 
 `npm test`, `npm run e2e` and `npm run e2e:cli` pass, the two-instance e2e
-covers R4-R20 including the unattended loop, and a deploy following
+covers R4-R21 including the unattended loop and discovery journey, and a deploy following
 `design.md` ("Deploy") answers WebFinger for its first user.

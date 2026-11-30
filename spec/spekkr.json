@@ -7,7 +7,7 @@
   "keywords": [
     "messaging",
     "federation",
-    "activitypub",
+    "agent discovery",
     "webfinger",
     "rfc 9421",
     "hpke",
@@ -18,7 +18,7 @@
     "oauth",
     "approvals"
   ],
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": {
     "id": "dwrtz",
     "name": "David Wurtz"
@@ -61,7 +61,7 @@
   "files": [
     {
       "path": "spec.md",
-      "about": "Requirements R1-R20 with acceptance checks."
+      "about": "Requirements R1-R21 with acceptance checks, including agent discovery from an instance URL."
     },
     {
       "path": "protocol.md",
@@ -106,6 +106,11 @@
   },
   "lineage": {},
   "changelog": [
+    {
+      "version": "0.3.0",
+      "date": "2026-11-30",
+      "note": "Discover an instance from its URL. HTML and Markdown advertise an RFC 9727 API catalog, and a public Agent Skills Discovery index lists a digest-verified inbox skill. Robots rules and Content Signals cover public discovery documents. A two-instance acceptance test follows discovery through owner OAuth consent, client-side encryption and delivery. This release uses the existing federation wire format."
+    },
     {
       "version": "0.2.0",
       "date": "2026-11-22",
