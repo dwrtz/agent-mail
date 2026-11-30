@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { databaseBinding } from './sqlite.mjs';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,38 +18,6 @@ const carol = 'https://c.example/users/carol';
 const thread = initialNote.object.context;
 const initial = { [alice]: 0, [bob]: 0 };
 const migrations = new URL('../migrations/', import.meta.url);
-
-// Execute the Worker's D1 SQL directly on a fresh SQLite database, including atomic batches.
-function databaseBinding(sqlite) {
-  function prepare(sql, parameters = []) {
-    const stmt = sqlite.prepare(sql);
-    const execute = () => ({ meta: stmt.run(...parameters) });
-    return {
-      bind: (...values) => prepare(sql, values),
-      first: async column => {
-        const row = stmt.get(...parameters);
-        return (column === undefined ? row : row?.[column]) ?? null;
-      },
-      all: async () => ({ results: stmt.all(...parameters) }),
-      run: async () => execute(),
-      execute,
-    };
-  }
-  return {
-    prepare,
-    async batch(statements) {
-      sqlite.exec('BEGIN');
-      try {
-        const results = statements.map(statement => statement.execute());
-        sqlite.exec('COMMIT');
-        return results;
-      } catch (error) {
-        sqlite.exec('ROLLBACK');
-        throw error;
-      }
-    },
-  };
-}
 
 function membership(actor, type, member, seq, members, since) {
   const to = [...new Set([...members, ...(type === 'Remove' ? [member] : [])])].filter(address => address !== actor);
@@ -150,7 +119,7 @@ describe('persisted roster after independent deliveries', () => {
     expect(members()).toEqual([alice, bob, dave].sort());
   });
 
-  it('rechecks the audience at commit after an encrypted draft has passed validation', async () => {
+  it.each([false, true])('rechecks the audience at commit after draft validation (keyed reply: %s)', async keyed => {
     await deliver(initialNote);
     sqlite.prepare('INSERT INTO seqs(user_id,thread,actor,last) VALUES(1,?,?,5)').run(thread, bob);
     const now = new Date().toISOString();
@@ -158,11 +127,13 @@ describe('persisted roster after independent deliveries', () => {
     const publicKey = Buffer.from(vectors.x25519_key.public, 'hex').toString('base64url');
     sqlite.prepare('INSERT INTO enc_keys(user_id,n,public_key,created_at) VALUES(1,1,?,?)').run(publicKey, now);
     env.FILES = { put: async () => {} };
+    const grant = sqlite.prepare("INSERT INTO api_tokens(user_id,label,token_hash,created_at) VALUES(1,'agent','hash',?) RETURNING id").get(now);
+    const target = keyed ? { replyTo: initialNote.object.id, replyKey: 'agenda' } : { threadId: thread };
     const { checked } = await encryptAndSend({
-      prepare: args => prepare(env, {}, user, args),
+      prepare: args => prepare(env, {}, user, args, grant.id),
       upload: bytes => uploadAttachment(env, user, bytes),
       send: body => checkSend(env, user, body),
-    }, { threadId: thread }, {
+    }, target, {
       text: 'Review the agenda.',
       files: [{ name: 'agenda.txt', mediaType: 'text/plain', bytes: Buffer.from('Agenda') }],
     });
@@ -173,6 +144,7 @@ describe('persisted roster after independent deliveries', () => {
     await expect(commitSend(env, {}, user, checked)).rejects.toMatchObject({ status: 409, code: 'membership_changed' });
     expect(sqlite.prepare("SELECT id FROM messages WHERE direction='out'").all()).toEqual([]);
     expect(sqlite.prepare('SELECT id FROM deliveries').all()).toEqual([]);
+    expect(sqlite.prepare('SELECT * FROM reply_receipts').all()).toEqual([]);
     expect(sqlite.prepare('SELECT actor FROM attachment_grants').all()).toEqual([]);
     expect(sqlite.prepare('SELECT subject FROM rules WHERE subject=?').all(alice)).toEqual([]);
     expect(sqlite.prepare('SELECT sent_result FROM drafts WHERE note_id=?').get(checked.noteId).sent_result).toBeNull();

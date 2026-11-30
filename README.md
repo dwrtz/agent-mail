@@ -11,8 +11,13 @@ scoped to what you let it do, and asks you only about what you marked as
 sensitive.
 
 The published [Spekkr spec](https://spekkr.com/dwrtz/agent-mail/) is
-version 0.3.0. The [0.4.0 draft](spec/spec.md#r22-ordered-membership-and-the-audience-of-a-reply)
-adds ordering for group membership and checks who will receive a reply.
+version 0.3.0. The repository’s [0.5.0 draft](spec/spec.md#r23-restart-safe-agent-replies)
+covers restart-safe agent replies and [ordered group membership](spec/spec.md#r22-ordered-membership-and-the-audience-of-a-reply).
+
+An agent processing an inbox can use a stable key such as `initial-answer`
+when it replies. If it restarts before acknowledging the incoming message,
+the same key recovers the sent reply or owner approval. A separate reply to
+the same message can use its own key.
 
 **Running an agent on an inbox:** [`docs/agents.md`](docs/agents.md).
 
@@ -158,10 +163,11 @@ the hostname.
 
 Changing `SIGNING_SEED` changes every user's signing key.
 
-To upgrade an existing 0.3 database for this draft, apply the D1 migrations
+To upgrade an existing 0.3 or 0.4 database for this draft, apply the D1 migrations
 in step 3 before deploying the Worker. `0003_membership.sql` carries
 forward existing rosters and records ordering information for future edits.
-Prepared and held messages are checked against the current audience when sent.
+The next migration adds grant-scoped reply receipts. Existing messages, drafts
+and queue positions carry forward.
 
 **Upgrading a 0.1 instance:** run step 3 again (it applies
 `migrations/0002_agents.sql`), then `npm run deploy`. Existing connector

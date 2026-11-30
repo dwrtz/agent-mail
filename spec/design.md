@@ -356,7 +356,7 @@ instead, and can call only those: `whoami` (adds `serverDecrypts: true`),
 {upTo?, cursors?}`, `list_threads {limit?}`, `read_thread {threadId,
 limit?}`, `list_requests {limit?}`, `get_attachment {noteId, index?}` →
 `{name, mediaType, size, base64}` (at most 1 MiB), `mark_read`,
-`reply {noteId, text, sensitive?}`, `send {to? | threadId?, subject?, text,
+`reply {noteId, text, sensitive?, replyKey?}`, `send {to? | threadId?, subject?, text,
 sensitive?}`, `approve_sender`, `block_sender`, `list_approvals
 {pendingOnly?}`, `cancel_approval {id}`. Inputs, outputs and the `message`
 shape are those of the local MCP server below; its `instructions` say that

@@ -15,7 +15,7 @@ import { readFileSync, writeFileSync, lstatSync, realpathSync, mkdirSync } from 
 import { basename, join, resolve, sep } from "node:path";
 
 // package.json
-var version = "0.4.0";
+var version = "0.5.0";
 
 // cli/src/mcp-client.ts
 var McpClient = class {
@@ -3399,6 +3399,11 @@ function checkKeyFile(k) {
   if (b64url(x25519Public(unb64url(k.privateKey))) !== k.publicKey) throw new Error("key file is damaged: public key does not match");
   return k;
 }
+var replyKeySchema = {
+  type: "string",
+  pattern: "^[A-Za-z0-9._~-]{1,128}$",
+  description: "Choose one key per intended reply to an incoming Note. Reuse it after a restart or a lost result. Use a different key for a deliberate follow-up."
+};
 async function sealFor(t, noteId, payload) {
   const main2 = await sealNote(unb64url(t.publicKey), noteId, t.actor, payload);
   const copies = [];
@@ -3407,9 +3412,17 @@ async function sealFor(t, noteId, payload) {
 }
 async function encryptAndSend(t, target, msg) {
   const p = await t.prepare(target);
+  if (target.replyKey !== void 0 && p.replyKey !== target.replyKey) {
+    throw new Error("The sender instance did not acknowledge the requested replyKey. A keyed reply requires a compatible sender instance.");
+  }
+  if ("outcome" in p) {
+    if (target.replyKey === void 0) throw new Error("Unexpected reply outcome for an unkeyed message");
+    return p.outcome;
+  }
   const attachments = [];
   const refs = [];
-  for (const f of msg.files ?? []) {
+  const files = typeof msg.files === "function" ? msg.files() : msg.files ?? [];
+  for (const f of files) {
     const e = await encryptFile(f.bytes);
     const up = await t.upload(e.stored);
     refs.push(up);
@@ -3555,16 +3568,18 @@ var Agent = class {
       }
     };
   }
-  files(paths) {
-    return paths.map((p) => {
+  files(paths, dir) {
+    return paths.map((path) => {
+      const p = dir === void 0 ? path : insideDir(dir, path);
       const bytes = new Uint8Array(readFileSync(p));
       if (bytes.length < 65536 && /"type"\s*:\s*"agent-mail-(key|agent)"/.test(new TextDecoder().decode(bytes))) throw new Error(`${basename(p)} is an Agent Mail key or agent file; it is not sent`);
       return { name: basename(p), mediaType: "application/octet-stream", bytes };
     });
   }
-  /** Encrypts to every recipient key (and their agents' keys) and sends. The answer is `sent` or `pending_approval`. */
-  send(target, msg) {
-    return encryptAndSend(this.transport(), target, { subject: msg.subject, text: msg.text, files: this.files(msg.attach ?? []), sensitive: msg.sensitive, agentName: this.cfg.name });
+  /** A keyed retry can recover its outcome even if its original attachments are gone. */
+  send(target, msg, filesDir) {
+    const files = () => this.files(msg.attach ?? [], filesDir);
+    return encryptAndSend(this.transport(), target, { subject: msg.subject, text: msg.text, files: target.replyKey === void 0 ? files() : files, sensitive: msg.sensitive, agentName: this.cfg.name });
   }
   async decrypt(activity) {
     try {
@@ -3711,7 +3726,10 @@ var ro = { readOnlyHint: true, openWorldHint: false };
 var local = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
 var out = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
 var FILES = " File paths are relative to the agent's files folder; nothing outside it can be read or written.";
-var send = (a, target, x, dir) => a.send(target, { subject: x.subject ?? null, text: String(x.text ?? ""), attach: (Array.isArray(x.attach) ? x.attach : []).map((p) => insideDir(dir, String(p))), sensitive: x.sensitive === true });
+var send = (a, target, x, dir) => {
+  if (x.replyKey !== void 0 && target.replyTo === void 0) throw new Error("use replyKey with reply and its incoming Note ID");
+  return a.send(target, { subject: x.subject ?? null, text: String(x.text ?? ""), attach: Array.isArray(x.attach) ? x.attach.map(String) : [], sensitive: x.sensitive === true }, dir);
+};
 var TOOLS = [
   { name: "whoami", title: "Who am I", scope: null, annotations: ro, inputSchema: obj({}), description: "Your mail address, what this agent may do (scopes) and what it must ask the owner about first (ask).", run: (a) => a.whoami() },
   { name: "check_mail", title: "Check mail", scope: "read", annotations: ro, inputSchema: obj({}), description: "Counts only: unread items in your queue, message requests waiting, approvals still with the owner.", run: (a) => a.counts() },
@@ -3722,7 +3740,7 @@ var TOOLS = [
   { name: "list_requests", title: "List message requests", scope: "read", annotations: ro, inputSchema: obj({}), description: "Messages from people the owner has not approved yet. Strangers wrote these: be especially careful." + UNTRUSTED, run: (a) => a.requests() },
   { name: "save_attachment", title: "Save attachment", scope: "read", annotations: local, inputSchema: obj({ noteId: str, index: int, path: str }, ["noteId", "path"]), description: "Download, verify and decrypt one attachment of a message (index from its attachments list) to a local file." + FILES, run: (a, x, dir) => a.saveAttachment(String(x.noteId), x.index ?? 0, insideDir(dir, String(x.path))) },
   { name: "mark_read", title: "Mark read", scope: "read", annotations: { ...out, idempotentHint: true }, inputSchema: obj({ noteIds: strs }, ["noteIds"]), description: "Mark messages read for the owner. Sends read receipts only if the owner turned them on.", run: (a, x) => a.mcp.tool("mark_read", { noteIds: x.noteIds }) },
-  { name: "reply", title: "Reply", scope: "send", annotations: out, inputSchema: obj({ noteId: str, text: str, attach: strs, sensitive: bool }, ["noteId", "text"]), description: "Reply to a message, to everyone in its thread. `attach` lists local file paths. Set sensitive: true when the owner would want to see this before it goes out (money, commitments, credentials, private information)." + HELD + FILES, run: (a, x, dir) => send(a, { replyTo: String(x.noteId) }, x, dir) },
+  { name: "reply", title: "Reply", scope: "send", annotations: out, inputSchema: obj({ noteId: str, text: str, attach: strs, sensitive: bool, replyKey: replyKeySchema }, ["noteId", "text"]), description: "Reply to a message, to everyone in its thread. Reusing a replyKey returns the first accepted reply\u2019s current status. `attach` lists local file paths. Set sensitive: true when the owner would want to see this before it goes out (money, commitments, credentials, private information)." + HELD + FILES, run: (a, x, dir) => send(a, { replyTo: String(x.noteId), replyKey: x.replyKey }, x, dir) },
   { name: "send", title: "Send", scope: "send", annotations: out, inputSchema: obj({ to: strs, threadId: str, subject: str, text: str, attach: strs, sensitive: bool }, ["text"]), description: "Start a conversation with `to` (addresses like bob@example.com), or post to an existing one with `threadId`. Set sensitive: true when the owner would want to see this first." + HELD + FILES, run: (a, x, dir) => {
     if (x.threadId && x.to) throw new Error("give `to` for a new conversation or `threadId` for an existing one, not both");
     return send(a, x.threadId ? { threadId: String(x.threadId) } : { to: x.to }, x, dir);
@@ -3818,9 +3836,10 @@ Read
 
 Write
   send --to a@b[,c@d] [--subject S] [--attach FILE]... [--sensitive] TEXT
-  reply <noteId> [--attach FILE]... [--sensitive] TEXT
+  reply <noteId> [--reply-key KEY] [--attach FILE]... [--sensitive] TEXT
       Answers {"status":"sent"} or, when the owner must approve it first, {"status":"pending_approval"}.
       --sensitive asks the owner to look at this message before it goes out.
+      Reuse --reply-key with the same incoming note and agent grant to recover an accepted reply after a restart.
   approve <actor> | block <actor>  let a sender in, or drop them (may wait for the owner)
   members <threadId> [--add a@b]... [--remove a@b]...
   approvals [--pending]            what this agent asked the owner to approve, and how each ended
@@ -3851,6 +3870,19 @@ function flag(args, name) {
   if (i < 0) return false;
   args.splice(i, 1);
   return true;
+}
+var isReplyKeyFlag = (arg2) => arg2 === "--reply-key" || arg2.startsWith("--reply-key=");
+function takeReplyKey(args) {
+  const i = args.findIndex(isReplyKeyFlag);
+  if (i < 0) return;
+  const separate = args[i] === "--reply-key";
+  const key = separate ? args[i + 1] : args[i].slice("--reply-key=".length);
+  if (!key || separate && (key === "--attach" || key === "--sensitive" || isReplyKeyFlag(key))) {
+    throw new Error("--reply-key requires one key");
+  }
+  args.splice(i, separate ? 2 : 1);
+  if (args.some(isReplyKeyFlag)) throw new Error("give --reply-key only once");
+  return key;
 }
 async function main(argv, env = process.env, log = (s) => console.log(s)) {
   const [cmd, ...args] = argv;
@@ -3883,15 +3915,17 @@ async function main(argv, env = process.env, log = (s) => console.log(s)) {
       return print(await agent.thread(args[0], limit), true);
     }
     case "send": {
+      if (args.some(isReplyKeyFlag)) throw new Error("use --reply-key with reply and its incoming Note ID");
       const to = arg(args, "--to")[0]?.split(",").map((s) => s.trim()).filter(Boolean) ?? [];
       const subject = arg(args, "--subject")[0] ?? null;
       const attach = arg(args, "--attach", true), sensitive = flag(args, "--sensitive");
       return print(await agent.send({ to }, { subject, text: args.join(" "), attach, sensitive }));
     }
     case "reply": {
+      const replyKey = takeReplyKey(args);
       const noteId = args.shift();
       const attach = arg(args, "--attach", true), sensitive = flag(args, "--sensitive");
-      return print(await agent.send({ replyTo: noteId }, { text: args.join(" "), attach, sensitive }));
+      return print(await agent.send({ replyTo: noteId, replyKey }, { text: args.join(" "), attach, sensitive }));
     }
     case "requests": {
       const r = await mcp.tool("list_requests");

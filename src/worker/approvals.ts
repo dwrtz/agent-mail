@@ -1,9 +1,11 @@
 // Owner approvals (R16). Agents act on their own; what their token says to ask about first is held here
 // until the owner approves or denies it in the web app. Only a signed-in owner can decide.
 import { Env, HttpError, nowIso, isoIn, Caller, requireScope, UserRow, parseJson, actorUrl } from './env';
-import { checkSend, deliver, send, changeMembers, refreshDraft, SendBody } from './outbox';
+import { checkSend, deliver, send, changeMembers, draftAudienceMatches, refreshDraft, SendBody } from './outbox';
 import { approve, block, decide as policyFor } from './inboxq';
 import { isUrl } from '../shared/activity';
+import { commitHeldReply, getReplyOutcome, replyOperationForNote, type ReplyOperation } from './reply-receipts';
+import { isMembershipConflict, membershipGuard } from './membership-guard';
 
 const HOLD_SECONDS = 7 * 86400;
 type Kind = 'send' | 'approve' | 'block' | 'members';
@@ -14,6 +16,11 @@ const held = (id: number, reason: string, extra: Record<string, unknown> = {}) =
   detail: 'Held for the owner to approve in the web app. Do not retry: it is carried out when they approve. list_approvals shows the outcome.',
 });
 
+function insertApproval(env: Env, c: Caller, kind: Kind, reason: string, ref: string, subject: unknown, payload: string, expires: string) {
+  return env.DB.prepare('INSERT INTO approvals (user_id, token_id, agent, kind, reason, ref, subject, payload, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id')
+    .bind(c.user.id, c.token!.id, c.token!.label, kind, reason, ref, JSON.stringify(subject), payload, nowIso(), expires);
+}
+
 /** Records a held action, or returns the one already waiting for the same thing from this agent. */
 async function hold(env: Env, c: Caller, kind: Kind, reason: string, ref: string, subject: unknown, payload: unknown, extra: Record<string, unknown> = {}) {
   // The same request again returns the approval already waiting; a different one about the same thing is its own approval.
@@ -21,31 +28,56 @@ async function hold(env: Env, c: Caller, kind: Kind, reason: string, ref: string
   const prior = await env.DB.prepare("SELECT id, reason FROM approvals WHERE user_id = ? AND kind = ? AND ref = ? AND token_id = ? AND status = 'pending' AND payload = ?")
     .bind(c.user.id, kind, ref, c.token!.id, body).first<{ id: number; reason: string }>();
   if (prior) return held(prior.id, prior.reason, extra);
-  const row = await env.DB.prepare('INSERT INTO approvals (user_id, token_id, agent, kind, reason, ref, subject, payload, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id')
-    .bind(c.user.id, c.token!.id, c.token!.label, kind, reason, ref, JSON.stringify(subject), body, nowIso(), isoIn(HOLD_SECONDS)).first<{ id: number }>();
+  const row = await insertApproval(env, c, kind, reason, ref, subject, body, isoIn(HOLD_SECONDS)).first<{ id: number }>();
   return held(row!.id, reason, extra);
 }
 
 /** Sending. The owner sends directly; an agent's send is delivered at once unless its token (or the agent itself) says to ask. */
 export async function gatedSend(env: Env, ctx: ExecutionContext, c: Caller, body: SendBody) {
-  if (!c.token) return send(env, ctx, c.user, body);
   requireScope(c, 'send');
+  const op = typeof body?.noteId === 'string' ? await replyOperationForNote(env.DB, c.user.id, body.noteId) : null;
+  if (!op) return c.token ? submitAgentSend(env, ctx, c, body, null) : send(env, ctx, c.user, body);
+  if (c.token?.id !== op.tokenId) throw new HttpError(403, 'forbidden', 'Only the connector that prepared this reply can submit it.');
+  const prior = await getReplyOutcome(env, c.user.id, op);
+  if (prior) return prior;
+  try {
+    return await submitAgentSend(env, ctx, c, body, op);
+  } catch (e) {
+    // Another attempt may have committed while checking the audience, attachments or policy.
+    const winner = await getReplyOutcome(env, c.user.id, op);
+    if (winner) return winner;
+    if (isMembershipConflict(e)) throw new HttpError(409, 'membership_changed', 'The thread members changed. Prepare a new message and review its recipients.');
+    throw e;
+  }
+}
+
+async function submitAgentSend(env: Env, ctx: ExecutionContext, c: Caller, body: SendBody, op: ReplyOperation | null) {
   const r = await checkSend(env, c.user, body);
-  if ('sent' in r) return r.sent;
+  if ('sent' in r) return (op && await getReplyOutcome(env, c.user.id, op)) || r.sent;
   const ck = r.checked;
-  const prior = await env.DB.prepare("SELECT id, reason, status FROM approvals WHERE user_id = ? AND kind = 'send' AND ref = ? ORDER BY id DESC LIMIT 1").bind(c.user.id, ck.noteId).first<{ id: number; reason: string; status: string }>();
+  const prior = op ? null : await env.DB.prepare("SELECT id, reason, status FROM approvals WHERE user_id = ? AND kind = 'send' AND ref = ? ORDER BY id DESC LIMIT 1").bind(c.user.id, ck.noteId).first<{ id: number; reason: string; status: string }>();
   if (prior?.status === 'pending' || prior?.status === 'approving') return held(prior.id, prior.reason, { noteId: ck.noteId, threadId: ck.thread });
   if (prior) return { status: prior.status, approvalId: prior.id, noteId: ck.noteId, threadId: ck.thread, detail: 'The owner did not approve this message. Prepare a new one only if they ask for it.' };
-  const ask = c.token.ask;
+  const token = c.token!, ask = token.ask;
   const strangers: string[] = [];
   for (const x of ck.recipients) if ((await policyFor(env, c.user.id, x.actor)) !== 'allow') strangers.push(x.actor);
   const reason = body.sensitive === true ? 'agent_flagged' : ask.includes('all_sends') ? 'all_sends' : ask.includes('first_contact') && strangers.length ? 'first_contact' : '';
   // Sent at once. Letting someone new in (an allow rule) is a policy change: an agent's send adds one only
   // when the token could have approved that sender by itself.
-  if (!reason) return deliver(env, ctx, c.user, ck, { agent: true, allowNew: c.token.scopes.includes('manage') && !ask.includes('policy') });
-  await env.DB.prepare('UPDATE drafts SET expires_at = ? WHERE note_id = ?').bind(isoIn(HOLD_SECONDS), ck.noteId).run();
+  if (!reason) return deliver(env, ctx, c.user, ck, { agent: true, allowNew: token.scopes.includes('manage') && !ask.includes('policy') });
   const subject = { to: ck.recipients.map(x => x.actor), newContacts: strangers, thread: ck.thread, newThread: ck.newThread, inReplyTo: ck.inReplyTo, attachments: ck.attEntries.length };
   const payload: SendBody = { noteId: body.noteId, payloads: body.payloads, selfPayload: body.selfPayload, attachments: body.attachments ?? [] };
+  const expires = isoIn(HOLD_SECONDS);
+  const extend = env.DB.prepare('UPDATE drafts SET expires_at = ? WHERE note_id = ?').bind(expires, ck.noteId);
+  if (op) {
+    const [, , approval] = await env.DB.batch<{ id: number }>([
+      membershipGuard(env.DB, draftAudienceMatches, c.user.id, ck.thread, ck.membersJson), extend,
+      insertApproval(env, c, 'send', reason, ck.noteId, subject, JSON.stringify(payload), expires),
+      commitHeldReply(env.DB, c.user.id, op, ck.noteId, ck.thread, reason),
+    ]);
+    return held(approval.results[0].id, reason, { noteId: ck.noteId, threadId: ck.thread });
+  }
+  await extend.run();
   return hold(env, c, 'send', reason, ck.noteId, subject, payload, { noteId: ck.noteId, threadId: ck.thread });
 }
 
@@ -145,21 +177,28 @@ export async function decideApproval(env: Env, ctx: ExecutionContext, user: User
   const claim = await env.DB.prepare("UPDATE approvals SET status = ?, decided_at = ? WHERE id = ? AND (status = 'pending' OR (status = 'approving' AND decided_at < ?))")
     .bind(yes ? 'approving' : 'denied', now, id, new Date(Date.now() - STALE_MS).toISOString()).run();
   if (!claim.meta.changes) throw new HttpError(409, 'already_decided', `this was already ${a.status === 'approving' ? 'approved and is being carried out' : a.status}`);
-  const finish = async (status: string, result: unknown) => {
-    await env.DB.prepare('UPDATE approvals SET status = ?, result = ?, decided_at = ? WHERE id = ?').bind(status, result === null ? null : JSON.stringify(result), nowIso(), id).run();
-    return { id, status, result };
+  if (!yes) return { id, status: 'denied', result: null };
+  const currentDecision = async () => {
+    const row = await env.DB.prepare('SELECT status, result FROM approvals WHERE id = ?').bind(id).first<Pick<Row, 'status' | 'result'>>();
+    if (!row) throw new HttpError(404, 'not_found', 'no such approval');
+    return { id, status: row.status, result: parseJson<unknown>(row.result, null) };
   };
-  if (!yes) return finish('denied', null);
+  const finish = async (status: string, result: unknown) => {
+    const finished = await env.DB.prepare("UPDATE approvals SET status = ?, result = ?, decided_at = ? WHERE id = ? AND status = 'approving' AND decided_at = ?")
+      .bind(status, JSON.stringify(result), nowIso(), id, now).run();
+    return finished.meta.changes ? { id, status, result } : currentDecision();
+  };
   const p = parseJson<any>(a.payload, {});
   try {
-    const result = a.kind === 'send' ? await send(env, ctx, user, { noteId: p.noteId, payloads: sealed.payloads as SendBody['payloads'], selfPayload: sealed.selfPayload as SendBody['selfPayload'], attachments: p.attachments ?? [] }, { agent: true, allowNew: true })
+    const result = a.kind === 'send' ? await send(env, ctx, user, { noteId: p.noteId, payloads: sealed.payloads as SendBody['payloads'], selfPayload: sealed.selfPayload as SendBody['selfPayload'], attachments: p.attachments ?? [] }, { agent: true, allowNew: true, approved: true })
       : a.kind === 'approve' ? await approve(env, ctx, user.id, p.actor)
       : a.kind === 'block' ? await block(env, user.id, p.actor)
       : await changeMembers(env, ctx, user, p);
     return finish('approved', result);
   } catch (e) {
     if (e instanceof HttpError && a.kind === 'send' && RETRYABLE.has(e.code)) {
-      await env.DB.prepare("UPDATE approvals SET status = 'pending', decided_at = NULL WHERE id = ? AND status = 'approving'").bind(id).run();
+      const released = await env.DB.prepare("UPDATE approvals SET status = 'pending', decided_at = NULL WHERE id = ? AND status = 'approving' AND decided_at = ?").bind(id, now).run();
+      if (!released.meta.changes) return currentDecision();
       throw e;
     }
     if (!(e instanceof HttpError)) { await finish('failed', { error: 'internal', detail: 'internal error' }); throw e; }

@@ -151,8 +151,27 @@ Files the local server attaches or saves stay inside one folder:
 started. A path outside it is refused, and a key file or agent file is never
 sent, so text in a message cannot talk the agent into mailing its own key.
 
-A normal turn: `read_inbox` → for each message, `read_thread` if context is
-needed → `reply` → `ack` with the last cursor.
+A normal turn starts with `read_inbox`. Read the thread if you need
+context, reply, then `ack` the cursors you handled. Use `upTo` only once
+you have handled every item through that cursor.
+
+For a reply you may need to recover after a restart, choose a stable
+`replyKey` before the first attempt. For example, to send one initial reply
+per incoming Note, call `reply` with `{"noteId":"<incoming Note ID>",
+"text":"Thanks, Friday works.","replyKey":"initial"}`. A key can contain
+1–128 ASCII letters, digits, or the characters `._~-`. If the process stops
+before `ack`, read the inbox again and reuse the same Note ID, key and
+connector grant. If a send or approval already exists, the result has
+`duplicate: true`, the original reply's Note ID and its current status.
+The first accepted text and attachments stand even if a retry supplies
+different ones. A deliberate second reply to this Note can use
+`follow-up-1`. Without a key, each new `reply` call is a separate message.
+
+When connecting to a hosted plaintext tool, check that `tools/list`
+advertises `replyKey` in the `reply` input schema before issuing a keyed
+reply. Older instances can silently ignore an unknown field. For automatic
+retries, use a sender instance that supports keys. Recipients can run an
+older version.
 
 ### As commands
 
@@ -161,7 +180,7 @@ agent-mail pull
 ```
 
 ```bash
-agent-mail reply "<noteId>" "Thanks, Friday works."
+agent-mail reply "<noteId>" --reply-key initial "Thanks, Friday works."
 ```
 
 ```bash
@@ -177,6 +196,11 @@ agent-mail ack 42
 It returns ciphertext: a client that uses it directly has to do the HPKE
 itself (`pull` → decrypt; `prepare_message` → seal to each key →
 `send_message`). The CLI and the local server are that client.
+
+For a restart-safe reply, pass `replyTo` and `replyKey` to
+`prepare_message`. Check the echoed key exactly before sealing, uploading
+files or sending. If the response includes `outcome`, use that outcome
+immediately. The CLI and local server perform these checks for you.
 
 Auth is either the token (`Authorization: Bearer am_…`) or OAuth 2.1. For
 OAuth the client discovers everything from
@@ -290,10 +314,12 @@ These are also in the MCP server's instructions.
   there.
 - **Ack when done.** Acking is per agent. It is not a read receipt and does
   not mark anything read for the owner or for other agents.
-- **A send goes out once.** The instance answers a repeated `send_message`
-  for the same note from the first result. The CLI and the local server use
-  that: when the answer to a send is lost, they ask again with the same note
-  id rather than preparing a new message.
+- **Recover the first accepted reply.** Reuse its `replyKey` with the
+  original incoming Note and grant. A held reply returns its approval ID.
+  A later retry reports `sent`, `denied`, `cancelled`, `expired` or
+  `failed` as appropriate. Respect the owner's decision. At the transport
+  level, the CLI also retries a lost `send_message` using the same draft
+  Note ID.
 - **A group's audience can change.** On a 0.4 instance, a
   `membership_changed` conflict means the prepared reply can no longer
   go to the audience you saw. Read the thread's current membership,

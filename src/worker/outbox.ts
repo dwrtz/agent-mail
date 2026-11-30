@@ -2,13 +2,16 @@
 import { Env, HttpError, nowIso, isoIn, actorUrl, UserRow, userById, parseJson, QueueMsg } from './env';
 import { resolveAddress, encKeyFromDoc, fetchActor, signedFetch, ActorDoc, SEND_MAX_AGE_MS } from './federation';
 import { ACTIVITY_CONTEXT, ENCRYPTED_PLACEHOLDER, MAX_GROUP, MAX_ATTACHMENTS, MAX_CLIENT_KEYS, MAX_INBOX_BODY, isUrl } from '../shared/activity';
+import { replyKeySchema, type MessageTarget } from '../shared/client';
 import { HPKE_IDS, HPKE_INFO } from '../shared/e2ee';
 import { b64url, te } from '../shared/enc';
 import { encKeys, clientKeys } from './keys';
 import { getThread } from './membership';
+import { completeApprovedReply, commitReplyReceipt, getReplyOutcome, type ReplyOperation } from './reply-receipts';
 import { isMembershipConflict, membershipGuard } from './membership-guard';
 
 const uuid = () => crypto.randomUUID();
+const validReplyKey = new RegExp(replyKeySchema.pattern);
 
 interface KeyRef { keyId: string; publicKey: string }
 export async function resolveMany(env: Env, ctx: ExecutionContext, to: string[]) {
@@ -37,14 +40,25 @@ async function myEncKey(env: Env, u: UserRow) {
   return { actor, keyId: `${actor}#enc-${k.n}`, publicKey: k.public_key, alsoKeys };
 }
 
-export async function prepare(env: Env, ctx: ExecutionContext, u: UserRow, body: { to?: string[]; replyTo?: string; threadId?: string }) {
+export async function prepare(env: Env, ctx: ExecutionContext, u: UserRow, body: MessageTarget, tokenId?: number) {
+  let operation: ReplyOperation | undefined;
+  if (body?.replyKey !== undefined) {
+    if (typeof body.replyKey !== 'string' || !validReplyKey.test(body.replyKey)
+        || !isUrl(body.replyTo) || body.to !== undefined || body.threadId !== undefined) {
+      throw new HttpError(400, 'bad_request', 'Give replyTo and a replyKey of 1–128 ASCII letters, digits, or ._~-.');
+    }
+    if (tokenId === undefined) throw new HttpError(403, 'connector_required', 'A keyed reply needs a connector token or OAuth grant.');
+    operation = { tokenId, parent: body.replyTo, key: body.replyKey };
+    const outcome = await getReplyOutcome(env, u.id, operation);
+    if (outcome) return { replyKey: operation.key, outcome };
+  }
   const me = actorUrl(env, u.handle);
   const self = await myEncKey(env, u);
   let thread: string; let members: string[]; let inReplyTo: string | null = null; let newThread = false;
   let recipientDocs: Awaited<ReturnType<typeof resolveMany>>;
   if (body?.replyTo || body?.threadId) {
     if (body.replyTo) {
-      const m = await env.DB.prepare('SELECT thread FROM messages WHERE user_id = ? AND note_id = ?').bind(u.id, body.replyTo).first<{ thread: string }>();
+      const m = await env.DB.prepare(`SELECT thread FROM messages WHERE user_id = ? AND note_id = ? ${operation ? "AND direction = 'in' AND type = 'Create'" : ''}`).bind(u.id, body.replyTo).first<{ thread: string }>();
       if (!m) throw new HttpError(404, 'not_found', 'no such message');
       thread = m.thread; inReplyTo = body.replyTo;
     } else thread = body.threadId!;
@@ -69,10 +83,10 @@ export async function prepare(env: Env, ctx: ExecutionContext, u: UserRow, body:
   const seq = last + 1; // provisional: the real number is taken when the message is sent
   const recipients = recipientDocs.map(r => ({ actor: r.actor, handle: r.handle, inbox: r.inbox, keyId: r.keyId!, publicKey: r.publicKey!, alsoKeys: r.alsoKeys }));
   const stored = recipients.map(r => ({ actor: r.actor, inbox: r.inbox, keyId: r.keyId, also: r.alsoKeys.map(k => k.keyId) }));
-  await env.DB.prepare('INSERT INTO drafts (note_id, user_id, thread, in_reply_to, recipients, members, seq, new_thread, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-    .bind(noteId, u.id, thread, inReplyTo, JSON.stringify({ activityId, recipients: stored }), JSON.stringify(members), seq, newThread ? 1 : 0, isoIn(3600)).run();
+  await env.DB.prepare('INSERT INTO drafts (note_id, user_id, thread, in_reply_to, recipients, members, seq, new_thread, expires_at, reply_token_id, reply_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(noteId, u.id, thread, inReplyTo, JSON.stringify({ activityId, recipients: stored }), JSON.stringify(members), seq, newThread ? 1 : 0, isoIn(3600), operation?.tokenId ?? null, operation?.key ?? null).run();
   return {
-    noteId, activityId, threadId: thread, inReplyTo, seq, members,
+    noteId, activityId, threadId: thread, inReplyTo, seq, members, ...(operation ? { replyKey: operation.key } : {}),
     recipients: recipients.map(r => ({ actor: r.actor, handle: r.handle, keyId: r.keyId, publicKey: r.publicKey, alsoKeys: r.alsoKeys })),
     self, info: HPKE_INFO, aadFormat: '<noteId>\\n<recipient actor>', suite: HPKE_IDS,
   };
@@ -84,6 +98,7 @@ export interface SendBody { noteId: string; payloads: Payload[]; selfPayload: Pa
 interface DraftRecipient { actor: string; inbox: string; keyId: string; also?: string[] }
 /** A send that passed every check and is ready to deliver. */
 export interface Checked {
+  replyOperation?: ReplyOperation;
   noteId: string; thread: string; inReplyTo: string | null; newThread: boolean; membersJson: string; activityId: string;
   recipients: DraftRecipient[]; byRecipient: Map<string, Payload>; selfPayload: Payload;
   attEntries: { id: string; ref: Record<string, unknown> }[];
@@ -149,7 +164,8 @@ export async function checkSend(env: Env, u: UserRow, body: SendBody): Promise<{
     if (!row || row.size !== a.size || row.digest !== a.digest) throw new HttpError(400, 'bad_request', `unknown attachment ${a?.url}`);
     attEntries.push({ id, ref: { type: 'Document', url: a.url, mediaType: 'application/octet-stream', 'am:size': row.size, 'am:digest': row.digest } });
   }
-  const checked: Checked = { noteId: d.note_id, thread: d.thread, inReplyTo: d.in_reply_to ?? null, newThread: !!d.new_thread, membersJson: d.members, activityId, recipients, byRecipient, selfPayload: body.selfPayload, attEntries };
+  const replyOperation = d.reply_key == null ? undefined : { tokenId: d.reply_token_id, parent: d.in_reply_to, key: d.reply_key };
+  const checked: Checked = { replyOperation, noteId: d.note_id, thread: d.thread, inReplyTo: d.in_reply_to ?? null, newThread: !!d.new_thread, membersJson: d.members, activityId, recipients, byRecipient, selfPayload: body.selfPayload, attEntries };
   // Every receiving inbox takes at most 256 KiB; copies for several keys can push a long message over.
   for (const r of recipients) {
     const size = te.encode(JSON.stringify(noteActivity(me, checked, byRecipient.get(r.actor)!, r.actor, { seq: Number.MAX_SAFE_INTEGER, published: '2026-01-01T00:00:00Z', agent: true }))).length;
@@ -163,7 +179,7 @@ const staleMark = () => `sending:${new Date(Date.now() - 60_000).toISOString()}`
 
 // A draft fixes its complete audience, including the sender. Ignore list order
 // so an equivalent snapshot does not invalidate already sealed ciphertext.
-const draftAudienceMatches = `EXISTS (
+export const draftAudienceMatches = `EXISTS (
   SELECT 1 FROM threads WHERE user_id = ?1 AND uri = ?2
   AND json_array_length(members) = json_array_length(?3)
   AND NOT EXISTS (SELECT value FROM json_each(members) EXCEPT SELECT value FROM json_each(?3))
@@ -182,13 +198,17 @@ async function checkDraftAudience(env: Env, userId: number, draft: { new_thread:
  * retryable; the queue messages go out after the batch, and cron re-queues any that were lost.
  * `allowNew`: add an allow rule for recipients that have none (what sending does for the owner).
  */
-export async function deliver(env: Env, ctx: ExecutionContext, u: UserRow, c: Checked, o: { agent?: boolean; allowNew?: boolean } = {}) {
+export async function deliver(env: Env, ctx: ExecutionContext, u: UserRow, c: Checked, o: { agent?: boolean; allowNew?: boolean; approved?: boolean } = {}) {
   const me = actorUrl(env, u.handle);
-  // Claim the draft so that two calls racing on the same note deliver once.
-  const mark = `sending:${nowIso()}`;
-  const claim = await env.DB.prepare("UPDATE drafts SET sent_result = ? WHERE note_id = ? AND user_id = ? AND (sent_result IS NULL OR (sent_result LIKE 'sending:%' AND sent_result < ?))")
-    .bind(mark, c.noteId, u.id, staleMark()).run();
-  if (!claim.meta.changes) throw new HttpError(409, 'send_in_progress', 'this message is already being sent');
+  // A new keyed send claims its operation inside the delivery transaction.
+  // Other sends use the draft's existing claim, including an owner's approval.
+  const newReply = o.approved ? undefined : c.replyOperation;
+  const mark = newReply ? null : `sending:${nowIso()}`;
+  if (mark !== null) {
+    const claim = await env.DB.prepare("UPDATE drafts SET sent_result = ? WHERE note_id = ? AND user_id = ? AND (sent_result IS NULL OR (sent_result LIKE 'sending:%' AND sent_result < ?))")
+      .bind(mark, c.noteId, u.id, staleMark()).run();
+    if (!claim.meta.changes) throw new HttpError(409, 'send_in_progress', 'this message is already being sent');
+  }
   let res: D1Result<{ id: number }>[];
   const result = { status: 'sent', noteId: c.noteId, threadId: c.thread, deliveries: c.recipients.map(r => ({ target: r.actor, status: 'queued' })) };
   try {
@@ -210,6 +230,8 @@ export async function deliver(env: Env, ctx: ExecutionContext, u: UserRow, c: Ch
           FROM seqs WHERE user_id = ?6 AND thread = ?7 AND actor = ?8`).bind(c.activityId, c.noteId, make(c.selfPayload, me), published, now, u.id, c.thread, me),
     ];
     if (!c.newThread) stmts.unshift(membershipGuard(db, draftAudienceMatches, u.id, c.thread, c.membersJson));
+    if (newReply) stmts.unshift(commitReplyReceipt(db, u.id, newReply, c.noteId, c.thread, result));
+    if (o.approved && c.replyOperation) stmts.push(completeApprovedReply(db, u.id, c.noteId, result));
     const first = stmts.length;
     for (const r of c.recipients) {
       stmts.push(db.prepare(`INSERT INTO deliveries (user_id, message_id, target, inbox, body, status, updated_at)
@@ -223,11 +245,11 @@ export async function deliver(env: Env, ctx: ExecutionContext, u: UserRow, c: Ch
       if (o.allowNew !== false) stmts.push(db.prepare("INSERT OR IGNORE INTO rules (user_id, subject, action, created_at) VALUES (?, ?, 'allow', ?)").bind(u.id, r.actor, now));
     }
     // Keep the draft for an hour as the record a retried send is answered from.
-    stmts.push(db.prepare('UPDATE drafts SET sent_result = ?, expires_at = ? WHERE note_id = ? AND sent_result = ?').bind(JSON.stringify(result), isoIn(3600), c.noteId, mark));
+    stmts.push(db.prepare('UPDATE drafts SET sent_result = ?, expires_at = ? WHERE note_id = ? AND sent_result IS ?').bind(JSON.stringify(result), isoIn(3600), c.noteId, mark));
     res = (await db.batch<{ id: number }>(stmts)).slice(first, first + c.recipients.length);
   } catch (e) {
     // The batch rolled back. Free the draft so a retry can claim it.
-    await env.DB.prepare('UPDATE drafts SET sent_result = NULL WHERE note_id = ? AND sent_result = ?').bind(c.noteId, mark).run().catch(() => {});
+    if (mark !== null) await env.DB.prepare('UPDATE drafts SET sent_result = NULL WHERE note_id = ? AND sent_result = ?').bind(c.noteId, mark).run().catch(() => {});
     if (isMembershipConflict(e)) throw staleAudience();
     throw e;
   }
@@ -244,7 +266,7 @@ async function wakeDeliveries(env: Env, batches: D1Result<{ id: number }>[]) {
 }
 
 /** Check and deliver in one step (the owner in the web app, or an approved held send). */
-export async function send(env: Env, ctx: ExecutionContext, u: UserRow, body: SendBody, o: { agent?: boolean; allowNew?: boolean } = {}) {
+export async function send(env: Env, ctx: ExecutionContext, u: UserRow, body: SendBody, o: { agent?: boolean; allowNew?: boolean; approved?: boolean } = {}) {
   const r = await checkSend(env, u, body);
   return 'sent' in r ? r.sent : deliver(env, ctx, u, r.checked, o);
 }

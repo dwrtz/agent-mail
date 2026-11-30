@@ -472,9 +472,12 @@ export async function runAgentSuite(c: Ctx): Promise<Result[]> {
       const bad = await mcp.rpc('tools/call', { name: 'send', arguments: args });
       assert(bad.isError && bad.content[0].text.includes(why), `send must refuse (${why}): ${bad.content?.[0]?.text}`);
     }
-    const flagged = await mcp.tool('reply', { noteId: q.noteId, text: 'I agree to the price.', sensitive: true });
+    const hostedReply = { noteId: q.noteId, text: 'I agree to the price.', sensitive: true, replyKey: 'price-review' };
+    const flagged = await mcp.tool('reply', hostedReply);
     assert(flagged.status === 'pending_approval' && flagged.reason === 'agent_flagged', 'sensitive is held here too');
     await S.api(`/api/approvals/${flagged.approvalId}/deny`, { body: {} });
+    const denied = await mcp.tool('reply', { ...hostedReply, sensitive: false, text: 'New wording after reconnect.' });
+    assert(denied.status === 'denied' && denied.noteId === flagged.noteId && denied.duplicate === true, 'the hosted reply must recover the denial');
 
     // An app that connects with OAuth: the opt-in is a box on the consent screen, unticked unless the owner ticks it.
     const reg: any = await (await fetch(`${S.base}/oauth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_name: 'Hosted App', redirect_uris: ['http://localhost:9/callback'] }) })).json();
@@ -486,7 +489,7 @@ export async function runAgentSuite(c: Ctx): Promise<Result[]> {
       const code = new URL((await S.api('/api/oauth/approve', { body: { allow: true, params, ask: [], ...(serverKey ? { serverKey: true } : {}) } })).redirect).searchParams.get('code')!;
       const tok: any = await (await fetch(`${S.base}/oauth/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: reg.client_id }) })).json();
       const m = new McpClient(`${S.base}/mcp`, tok.access_token); await m.init();
-      return { tok, tools: (await m.rpc('tools/list')).tools.map((x: any) => x.name) as string[] };
+      return { tok, mcp: m, tools: (await m.rpc('tools/list')).tools.map((x: any) => x.name) as string[] };
     };
     const without = await exchange(false), withKey = await exchange(true);
     assert(without.tools.includes('pull') && !without.tools.includes('read_inbox'), 'consent without the box: ciphertext tools');
@@ -496,7 +499,14 @@ export async function runAgentSuite(c: Ctx): Promise<Result[]> {
     const serverKeys = async () => ((await (await fetch(S.actor)).json()) as any)['am:serverKeys'] ?? [];
     assert((await serverKeys()).includes(appKey), 'the app\'s server-held key is published');
     const form = (p: Record<string, string>) => fetch(`${S.base}/oauth/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(p) });
-    assert((await form({ grant_type: 'refresh_token', refresh_token: withKey.tok.refresh_token })).status === 200, 'refresh');
+    const beforeRefresh = await withKey.mcp.tool('reply', hostedReply);
+    const refresh = await form({ grant_type: 'refresh_token', refresh_token: withKey.tok.refresh_token });
+    assert(refresh.status === 200, 'refresh');
+    const newAccess = await refresh.json() as { access_token: string };
+    const reconnected = new McpClient(`${S.base}/mcp`, newAccess.access_token); await reconnected.init();
+    const afterRefresh = await reconnected.tool('reply', hostedReply);
+    assert(beforeRefresh.status === 'pending_approval' && afterRefresh.duplicate && afterRefresh.approvalId === beforeRefresh.approvalId,
+      'a refreshed grant must recover the same held reply');
     assert((await form({ grant_type: 'refresh_token', refresh_token: withKey.tok.refresh_token })).status === 400, 'a refresh token used twice');
     assert(!(await serverKeys()).includes(appKey) && !(await S.api('/api/tokens')).tokens.some((x: any) => x.label === 'Hosted App' && x.serverKey), 'a grant that ended (its refresh token was reused) must take its server-held key with it');
     if (off) {
@@ -532,6 +542,77 @@ export async function runAgentSuite(c: Ctx): Promise<Result[]> {
     const dropped = await S.api('/api/requests/block', { body: { actor: probe.actor } });
     await S.api(`/api/rules?subject=${enc(probe.actor)}`, { method: 'DELETE' });
     return `24 sent, all answered 202, 20 held; ${dropped.dropped} dropped again`;
+  });
+
+  await t('T24', 'Restart-safe encrypted replies across concurrent clients and owner approval', async () => {
+    const agent = await B.agent({ label: 'Reply worker' }), other = await B.agent({ label: 'Second reply worker' });
+    try {
+      const secondSession = new McpClient(`${B.base}/mcp`, agent.token);
+      await secondSession.init();
+      const clients = [agent.mcp, secondSession];
+      const request = await encryptAndSend(A.apiTransport(), { to: [B.address] }, { text: 'Review this release.' });
+      await waitFor('review request at B', () => inQueue(B, request.noteId));
+      const replyTo = request.noteId;
+      async function race(replyKey: string, flags: [boolean, boolean]) {
+        const drafts = await Promise.all(clients.map(client => client.tool('prepare_message', { replyTo, replyKey })));
+        assert(drafts.every(d => d.replyKey === replyKey && d.recipients && !d.outcome), 'preparing alone must leave the key available');
+        const bodies = await Promise.all(drafts.map((draft, index) => encryptAndSend({
+          ...agent.transport, prepare: async () => draft, send: async body => body,
+        }, { replyTo }, { text: `Reviewer ${index + 1}, ${flags[index] ? 'held' : 'direct'} response.`, sensitive: flags[index] })));
+        const [one, two] = await Promise.all(clients.map((client, index) => client.tool('send_message', bodies[index])));
+        assert(one.noteId === two.noteId && one.status === two.status && one.approvalId === two.approvalId, 'competing ciphertexts must produce one outcome');
+        const replay = await secondSession.tool('prepare_message', { replyTo, replyKey });
+        assert(replay.replyKey === replyKey && replay.outcome?.duplicate === true && replay.outcome.noteId === one.noteId &&
+          replay.outcome.threadId === request.threadId && replay.outcome.status === one.status && replay.outcome.approvalId === one.approvalId, 'prepare must recover the accepted result');
+        return one;
+      }
+      const key = crypto.randomUUID(), nextKey = crypto.randomUUID(), mixedKey = crypto.randomUUID();
+      const direct = await race(key, [false, false]);
+      assert(direct.status === 'sent', 'an ordinary reply should send');
+      const first = await waitFor('winning direct reply at A', () => inQueue(A, direct.noteId));
+      assert(['Reviewer 1, direct response.', 'Reviewer 2, direct response.'].includes((await decryptActivity(A.keys, first.activity)).content), 'the peer should decrypt the winning direct reply');
+      const held = await race(nextKey, [true, true]);
+      assert(held.status === 'pending_approval' && held.noteId !== direct.noteId, 'a deliberate follow-up must have its own identity and approval');
+      const pending = (await B.api('/api/approvals?status=pending')).items.filter((a: any) => a.agent === 'Reply worker');
+      assert(pending.length === 1 && pending[0].id === held.approvalId, 'two held sends must create one pending approval');
+      const reviewed = (await decryptActivity(B.keys, pending[0].activity)).content;
+      assert(!(await inQueue(A, held.noteId)), 'the held reply must wait for the owner');
+      assert((await approveSend(B, pending[0])).status === 'approved', 'owner should be able to approve the held reply');
+      const after = (await secondSession.tool('prepare_message', { replyTo, replyKey: nextKey })).outcome;
+      assert(after?.status === 'sent' && after.duplicate === true && after.noteId === held.noteId, 'a recovered approval must report its current outcome');
+      const approved = await waitFor('approved reply at A', () => inQueue(A, held.noteId));
+      assert((await decryptActivity(A.keys, approved.activity)).content === reviewed, 'the approved reply must decrypt to the owner-reviewed text');
+
+      const mixed = await race(mixedKey, [true, false]);
+      const ownerItems = (await B.api('/api/approvals?status=pending')).items.filter((a: any) => a.agent === 'Reply worker');
+      const heldWon = mixed.status === 'pending_approval';
+      assert(ownerItems.length === (heldWon ? 1 : 0), 'the losing attempt must leave no pending approval');
+      if (heldWon) {
+        assert(ownerItems[0].id === mixed.approvalId && !(await inQueue(A, mixed.noteId)), 'the direct attempt must not bypass the winning hold');
+        await approveSend(B, ownerItems[0]);
+      } else assert(mixed.status === 'sent', 'the winning direct reply should send');
+      const mixedPeer = await waitFor('winning mixed-policy reply', () => inQueue(A, mixed.noteId));
+      assert((await decryptActivity(A.keys, mixedPeer.activity)).content === (heldWon ? 'Reviewer 1, held response.' : 'Reviewer 2, direct response.'), 'the winning policy and ciphertext must belong to the same attempt');
+
+      const separate = await other.mcp.tool('prepare_message', { replyTo, replyKey: key });
+      assert(separate.replyKey === key && !separate.outcome, 'a separate grant has its own key scope');
+      const wrongGrant = await bearer(B.base, agent.token, `/users/${B.me.handle}/outbox`, { body: { noteId: separate.noteId } });
+      assert(wrongGrant.status === 403, 'a different grant cannot submit the keyed draft');
+      const httpReplay = await bearer(B.base, agent.token, '/api/outbox/prepare', { body: { replyTo, replyKey: key } });
+      assert(httpReplay.body?.outcome?.noteId === direct.noteId && httpReplay.body.outcome.duplicate, 'REST and MCP share the same grant receipt');
+      const isolated = await encryptAndSend({ ...other.transport, prepare: async () => separate }, { replyTo }, { text: 'A separate review.' });
+      assert(isolated.status === 'sent' && isolated.noteId !== direct.noteId, 'another agent must be able to reply independently');
+      await waitFor('isolated reply at A', () => inQueue(A, isolated.noteId));
+      const replies = (await threadOf(A, request.threadId)).filter((m: any) => m.activity?.object?.inReplyTo === replyTo);
+      const ids = replies.map((m: any) => m.activity.object.id);
+      const intended = [direct, held, mixed, isolated];
+      assert(ids.length === intended.length && intended.every(r => ids.includes(r.noteId)), 'peer should have one copy for each intended reply');
+      const sequences = replies.map((m: any) => m.activity.object['am:seq']).sort((a: number, b: number) => a - b);
+      assert(sequences.every((n: number, i: number) => n === i + 1), 'only accepted replies should consume a sender sequence number');
+      assert(replies.every((m: any) => [key, nextKey, mixedKey].every(k => !JSON.stringify(m.activity).includes(k))), 'reply keys must stay local');
+    } finally {
+      for (const grant of [agent, other]) await B.api(`/api/tokens/${grant.id}`, { method: 'DELETE' });
+    }
   });
 
   return results;

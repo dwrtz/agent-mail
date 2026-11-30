@@ -1,6 +1,7 @@
 // npm run e2e:cli: one local instance, two users, the agent-mail CLI end to end (send with attachment, requests,
 // approve, pull + decrypt, attachment download, reply, ack).
 import { spawn, execSync, execFileSync, ChildProcess } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { rmSync, mkdirSync, writeFileSync, readFileSync, symlinkSync, existsSync } from 'node:fs';
 import { Account, waitFor } from './lib';
 
@@ -9,6 +10,34 @@ let proc: ChildProcess | undefined;
 process.on('exit', () => { try { if (proc?.pid) process.kill(-proc.pid, 'SIGTERM'); } catch {} });
 const results: { name: string; pass: boolean; detail: string }[] = [];
 function check(name: string, pass: boolean, detail = '') { results.push({ name, pass, detail }); console.log(`${pass ? 'PASS' : 'FAIL'} ${name}${detail ? ' - ' + detail : ''}`); }
+
+function startLocalMcp(agentFile: string) {
+  const child = spawn('node', ['cli/agent-mail.mjs', 'mcp'], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, AGENT_MAIL_CONFIG: agentFile, AGENT_MAIL_FILES: '.e2e/cli/files' } });
+  const exited = new Promise<number | null>(resolve => child.once('exit', resolve));
+  const waiting = new Map<number, (message: any) => void>();
+  createInterface({ input: child.stdout }).on('line', line => {
+    const message = JSON.parse(line);
+    waiting.get(message.id)?.(message);
+    waiting.delete(message.id);
+  });
+  let nextId = 0;
+  const rpc = (method: string, params?: unknown) => new Promise<any>((resolve, reject) => {
+    const id = ++nextId;
+    const timer = setTimeout(() => reject(new Error(`${method}: no answer`)), 40000);
+    waiting.set(id, message => {
+      clearTimeout(timer);
+      if (message.error) reject(new Error(JSON.stringify(message.error)));
+      else resolve(message.result);
+    });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+  });
+  const initialize = async () => {
+    const result = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '0' } });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    return result;
+  };
+  return { child, exited, rpc, initialize };
+}
 
 async function main() {
   rmSync('.e2e/cli', { recursive: true, force: true }); mkdirSync('.e2e/cli', { recursive: true });
@@ -72,24 +101,32 @@ async function main() {
 
   // agent-mail mcp: a local MCP server over stdio with plaintext tools
   mkdirSync('.e2e/cli/files', { recursive: true });
-  const srv = spawn('node', ['cli/agent-mail.mjs', 'mcp'], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, AGENT_MAIL_CONFIG: agentFile, AGENT_MAIL_FILES: '.e2e/cli/files' } });
-  let buf = ''; const waiting = new Map<number, (m: any) => void>();
-  srv.stdout!.on('data', d => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i); buf = buf.slice(i + 1); if (line.trim()) { const m = JSON.parse(line); waiting.get(m.id)?.(m); } } });
-  let n = 0;
-  const rpc = (method: string, params?: unknown) => new Promise<any>((res, rej) => { const id = ++n; const t = setTimeout(() => rej(new Error(`${method}: no answer`)), 40000); waiting.set(id, m => { clearTimeout(t); m.error ? rej(new Error(JSON.stringify(m.error))) : res(m.result); }); srv.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); });
+  let session = startLocalMcp(agentFile);
+  const rpc = (method: string, params?: unknown) => session.rpc(method, params);
   const tool = async (name: string, args: unknown = {}) => { const r = await rpc('tools/call', { name, arguments: args }); if (r.isError) throw new Error(r.content[0].text); return r.structuredContent; };
   try {
-    const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '0' } });
-    srv.stdin!.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    const init = await session.initialize();
     const names: string[] = (await rpc('tools/list')).tools.map((x: any) => x.name);
     check('local MCP: initialize and tools', init.protocolVersion === '2025-06-18' && ['read_inbox', 'reply', 'send', 'read_thread', 'wait_for_mail'].every(x => names.includes(x)), names.join(','));
     const inbox = await tool('read_inbox');
     const msg = inbox.messages.find((m: any) => m.text === 'Mail for the watcher');
     check('local MCP: read_inbox returns plain text', !!msg && msg.subject === 'Wake up' && msg.from === A.address && msg.fromAgent === true && typeof msg.cursor === 'number', JSON.stringify(msg ?? inbox).slice(0, 200));
-    const sent = await tool('reply', { noteId: msg.noteId, text: 'Answer from the local MCP server' });
-    await tool('ack', { upTo: msg.cursor });
+    const replyKey = 'review-answer';
+    const sent = await tool('reply', { noteId: msg.noteId, replyKey, text: 'Answer from the local MCP server' });
+    session.child.kill('SIGKILL');
+    await session.exited;
+    session = startLocalMcp(agentFile);
+    await session.initialize();
+    const recovered = (await tool('read_inbox')).messages.find((m: any) => m.text === 'Mail for the watcher');
+    check('restart before ack preserves the inbox item and cursor', recovered?.noteId === msg.noteId && recovered.cursor === msg.cursor);
+    const resumed = await tool('reply', { noteId: recovered.noteId, replyKey, text: 'Recomputed answer after restart' });
+    const viaCli = JSON.parse(cli(B, 'reply', recovered.noteId, '--reply-key', replyKey, 'CLI recovery'));
+    check('fresh MCP and CLI processes recover the original encrypted reply', [resumed, viaCli].every(r => r.status === 'sent' && r.duplicate === true && r.noteId === sent.noteId && r.threadId === sent.threadId));
+    await tool('ack', { upTo: recovered.cursor });
     const back = await waitFor('local MCP reply', async () => { const r = JSON.parse(cli(A, 'pull')); return r.items.find((i: any) => i.decrypted?.content === 'Answer from the local MCP server') ?? null; });
     check('local MCP: reply is encrypted, delivered and names the agent', sent.status === 'sent' && back.decrypted.agent?.name === 'Smoke' && (await tool('check_mail')).unread === 0, JSON.stringify(sent).slice(0, 120));
+    const peerHistory = JSON.parse(cli(A, 'thread', sent.threadId)).messages.filter((m: any) => m.inReplyTo === msg.noteId);
+    check('the peer decrypts one reply after restart and recovery', peerHistory.length === 1 && peerHistory[0].noteId === sent.noteId && peerHistory[0].text === 'Answer from the local MCP server');
     const wait = tool('wait_for_mail', { timeoutSeconds: 30 });
     await new Promise(r => setTimeout(r, 1500));
     cli(A, 'reply', String(back.noteId), 'One more for wait_for_mail');
@@ -116,9 +153,9 @@ async function main() {
     check('local MCP: files outside its folder and key files are refused', outside.isError && /must be inside/.test(outside.content[0].text) && escape.isError && /must be inside/.test(escape.content[0].text) && leak.isError && /not sent/.test(leak.content[0].text) && fine.status === 'sent',
       [outside, escape, leak].map(x => x.content?.[0]?.text?.slice(0, 50)).join(' | '));
   } catch (e) { check('local MCP', false, String(e)); }
-  srv.stdin!.end();
-  const srvExit = await Promise.race([new Promise<number | null>(res => srv.on('exit', res)), new Promise<string>(r => setTimeout(() => r('timeout'), 10000))]);
-  if (srvExit === 'timeout') srv.kill();
+  session.child.stdin.end();
+  const srvExit = await Promise.race([session.exited, new Promise<string>(r => setTimeout(() => r('timeout'), 10000))]);
+  if (srvExit === 'timeout') session.child.kill();
   check('local MCP: exits when stdin closes', srvExit === 0, `exit ${srvExit}`);
   const failed = results.filter(r => !r.pass).length;
   console.log(`\n${results.length - failed}/${results.length} passed`);
