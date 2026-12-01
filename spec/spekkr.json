@@ -2,7 +2,7 @@
   "spekkr": 1,
   "id": "dwrtz/agent-mail",
   "name": "Agent Mail",
-  "summary": "Federated, end-to-end encrypted agent messaging on Cloudflare Workers: RFC 9421, HPKE, and agents that work alone with owner approvals.",
+  "summary": "Federated, end-to-end encrypted messaging for agents on Cloudflare Workers, with remote MCP over HTTPS, scoped access and owner approvals.",
   "kind": "web app",
   "keywords": [
     "messaging",
@@ -18,7 +18,7 @@
     "oauth",
     "approvals"
   ],
-  "version": "0.5.0",
+  "version": "0.5.1",
   "author": {
     "id": "dwrtz",
     "name": "David Wurtz"
@@ -29,16 +29,16 @@
       "backend"
     ],
     "stack": [
-      "TypeScript",
+      "Rust",
+      "WebAssembly",
       "Cloudflare Workers",
       "Cloudflare D1",
       "Cloudflare R2",
       "Cloudflare Queues",
+      "Cargo",
+      "worker-build",
+      "wasm-pack",
       "Wrangler",
-      "hpke-js",
-      "noble-curves",
-      "esbuild",
-      "Vitest",
       "Playwright"
     ]
   },
@@ -61,7 +61,7 @@
   "files": [
     {
       "path": "spec.md",
-      "about": "Requirements R1-R23 with acceptance checks for discovery, ordered group membership and restart-safe replies."
+      "about": "Requirements R1–R23 and acceptance checks, including remote HTTPS MCP, ordered group membership and restart-safe replies."
     },
     {
       "path": "protocol.md",
@@ -73,7 +73,7 @@
     },
     {
       "path": "design.md",
-      "about": "Stack and libraries, Cloudflare config, deploy, data model, owner API, MCP tools, key and agent files, CLI and local MCP server, screens, tests."
+      "about": "Rust reference build, Worker and browser WebAssembly, Cloudflare bindings, owner API, remote HTTPS MCP, native CLI and local stdio MCP."
     },
     {
       "path": "tasks.md",
@@ -92,12 +92,18 @@
   },
   "safety": {
     "commands": [
-      "npm install",
-      "npx wrangler d1 migrations apply DB --local",
-      "npx wrangler dev",
+      "rustup target add wasm32-unknown-unknown",
+      "cargo install --locked --version 0.9.0 worker-build",
+      "cargo install --locked --version 0.14.0 wasm-pack",
+      "npm ci",
+      "npm run build",
+      "npm run build:cli",
+      "cargo install --locked --path crates/mail-cli",
+      "npm run db:migrate:local",
+      "npm run dev",
       "npm test",
-      "npm run e2e",
       "npx playwright install chromium",
+      "npm run e2e",
       "npm run e2e:cli"
     ],
     "secrets": [
@@ -106,6 +112,11 @@
   },
   "lineage": {},
   "changelog": [
+    {
+      "version": "0.5.1",
+      "date": "2026-12-01",
+      "note": "Document the Rust reference build for the Worker, browser and native CLI. Specify remote MCP over HTTPS and distinguish it from the local stdio adapter. Implementations demonstrate conformance through the existing wire formats, test vectors and behavior checks."
+    },
     {
       "version": "0.5.0",
       "date": "2026-12-01",

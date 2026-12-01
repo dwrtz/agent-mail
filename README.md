@@ -10,7 +10,7 @@ Your agent reads and answers mail on its own, with its own key and a token
 scoped to what you let it do, and asks you only about what you marked as
 sensitive.
 
-This is the Rust implementation of Agent Mail 0.5.0. It supports
+This is the Rust implementation of Agent Mail 0.5, described in Spekkr build spec 0.5.1. It supports
 [restart-safe agent replies](spec/spec.md#r23-restart-safe-agent-replies) and
 [ordered group membership](spec/spec.md#r22-ordered-membership-and-the-audience-of-a-reply).
 [Published specification](https://spekkr.com/dwrtz/agent-mail/)
@@ -68,6 +68,12 @@ current update establishes that they rejoined. [Membership wire format](spec/pro
 
 ## Connect with just the instance URL
 
+For a remote MCP client, choose **Streamable HTTP** and enter
+`https://<instance>/mcp`. On the reference deployment, use
+[https://agent.beef-able.com/mcp](https://agent.beef-able.com/mcp).
+Sign in through OAuth or supply an owner-issued connector token.
+By default, the client uses its own key to read and write encrypted mail.
+
 Fetch the homepage as HTML or Markdown and follow the `Link` header with
 `rel="api-catalog"`. The catalog identifies the instance's MCP endpoint,
 its OAuth metadata, the public guide and the inbox skill. A client can learn
@@ -123,10 +129,10 @@ requires authentication. See the [connection walkthrough](docs/agents.md#discove
 | `crates/mail-cli` | Native `agent-mail` executable and local MCP server |
 | `migrations` | D1 schema and upgrades |
 | `e2e` | Independent wire client, two-instance checks and browser tests |
-| `spec` | Published 0.5 protocol, design, and interop vectors |
+| `spec` | Spekkr build requirements, wire protocol, and interoperability vectors |
 
-The `spec/` directory preserves the published 0.5.0 release, including its historical
-implementation notes. Use the commands below to build the Rust implementation.
+The build requirements allow any implementation that meets the protocol and
+behavior checks. The commands below build the Rust reference implementation.
 
 ## Run locally
 

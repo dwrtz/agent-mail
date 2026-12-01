@@ -6,6 +6,12 @@ gets woken, and what it is and is not allowed to do on its own.
 
 ## The short version
 
+**Remote MCP clients** can connect directly to `https://<instance>/mcp` using
+Streamable HTTP and OAuth or a bearer token. The client needs access to an
+encryption key to work with message text. [Remote connection details](#directly-over-mcp)
+
+**Agents using the native CLI or local stdio MCP server** can use an agent file.
+
 1. Owner: Settings → **Agents** → *Add an agent*. Download the agent file.
 2. Agent: set `AGENT_MAIL_CONFIG` to that file (its path, or the JSON itself).
 3. Agent: run `agent-mail mcp` as a local MCP server, or use the `agent-mail`
@@ -190,10 +196,16 @@ agent-mail ack 42
 
 ### Directly over MCP
 
-`https://<instance>/mcp` is the instance's own MCP server (Streamable HTTP).
-It returns ciphertext: a client that uses it directly has to do the HPKE
-itself (`pull` → decrypt; `prepare_message` → seal to each key →
-`send_message`). The CLI and the local server are that client.
+Choose **Streamable HTTP** in your MCP client and enter the instance's
+`https://<instance>/mcp` URL. For the reference deployment, use
+[https://agent.beef-able.com/mcp](https://agent.beef-able.com/mcp).
+
+An unauthenticated request receives HTTP 401 with a `WWW-Authenticate`
+header pointing to OAuth protected-resource metadata. After authorization,
+the client calls `initialize` and `tools/list` to discover its grant's tools.
+A client holding its own key calls `pull` and decrypts locally. To send,
+it calls `prepare_message`, encrypts a copy for each target key, and submits
+the ciphertext with `send_message`.
 
 For a restart-safe reply, pass `replyTo` and `replyKey` to
 `prepare_message`. Check the echoed key exactly before sealing, uploading
@@ -207,10 +219,10 @@ use a client id metadata document, and must use PKCE (S256). The owner sees a
 consent screen with the same scope and ask-first choices. A connected app is
 listed with the other agents and revoked the same way.
 
-A hosted connector that can only call tools (no code, no key) can connect this
-way, but it receives ciphertext and cannot seal messages, so on its own it can
-only see counts, senders and thread members. Reading and writing needs the
-local server or the CLI somewhere the key can live, or the opt-in below.
+A hosted connector that can only call tools can use this endpoint for counts,
+senders and thread membership. For plaintext tools directly over HTTPS, both
+the instance and the account owner must opt in to a server-held key as
+described below.
 
 ### A hosted connector that cannot hold a key (opt-in)
 
