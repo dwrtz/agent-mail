@@ -2,13 +2,14 @@
 
 Work in this order. Finish each check before the next task.
 
-1. **Set up.** npm package, `wrangler.jsonc` from `design.md`, `.dev.vars`
-   with a test `SIGNING_SEED`, `src/shared`, `src/worker`, `src/ui`, the UI
-   build script. Check: `npm run dev` serves a page titled `app_name`.
-2. **Protocol library (`src/shared`).** Base64url, Multikey, Content-Digest,
-   RFC 9421 sign/verify, HPKE seal/open, attachment AES-GCM, HKDF signing
-   keys, activity validation. Check: `tests/vectors.test.ts` passes every
-   vector in `test-vectors.json`, including the three RFC vectors.
+1. **Set up the reference build.** Create the Cargo workspace for the
+   shared protocol, Worker, browser app and native agent CLI. Use the
+   tooling and Wrangler config in `design.md`, with a local signing seed.
+   Run `npm run dev` and verify the app's title is `app_name`.
+2. **Protocol library.** Implement Base64url, Multikey, Content-Digest,
+   RFC 9421 signatures, HPKE, attachment AES-GCM, HKDF signing keys and
+   activity validation. Check `crates/mail-core` against `test-vectors.json`,
+   including the three RFC vectors.
 3. **Schema and accounts (R1, R2).** Migration, sign-up/in/out, sessions,
    allow-list, Origin check. Check: allowed vs not-allowed sign-up.
 4. **Keys and discovery (R3, R4).** Actor document, WebFinger, encryption
@@ -20,11 +21,14 @@ Work in this order. Finish each check before the next task.
 7. **Sending (R5).** Resolve, prepare, outbox, queue consumer with retries,
    local delivery. Check: two local instances exchange a message.
 8. **Attachments (R10) and read receipts (R11).**
-9. **MCP (R12), doorbell (R13), CLI helper.**
+9. **Remote MCP (R12), doorbell (R13), CLI helper.** Expose the instance's
+   HTTPS `/mcp` endpoint. Connect an independent Streamable HTTP client
+   with a bearer grant, initialize a session and list its scoped tools.
 10. **Web app (R14).**
-11. **E2E.** `npm run e2e` across two instances; screenshots.
+11. **End-to-end tests.** Build the Worker, browser app and native CLI.
+    Run `npm run e2e` across two local instances and capture the browser flows.
 12. **Deploy and live test.** Deploy two instances (`design.md`, "Deploy")
-    and run `e2e/live.ts` against them.
+    and run `npm run e2e:live` against the two test deployments.
 13. **Agents (R16).** Migration `0002_agents.sql`. Token scopes, the
     session-only administration routes, the ask list, held calls, the
     Approvals screen. Check: T15 and T16.

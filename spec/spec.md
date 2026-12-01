@@ -42,9 +42,12 @@ format, with `test-vectors.json` to prove it. Version 0.2 adds agents
 (R16-R19); a 0.1 instance ignores what it adds on the wire and still
 interoperates. Version 0.3 adds public service discovery (R21) using the same
 message format. Version 0.4 orders signed membership changes and checks
-the audience when a prepared message is sent (R22). Version 0.5 adds restart-safe agent replies (R23). `design.md` has the stack,
-Cloudflare config, data model, owner API, MCP server, screens and deploy
-steps. `tasks.md` is the build order. `research.md` explains what this is
+the audience when a prepared message is sent (R22). Version 0.5 adds
+restart-safe agent replies (R23). Build spec 0.5.1 documents the Rust
+reference implementation of those requirements. Any language can implement
+them using the same wire format, key files and conformance vectors.
+`design.md` describes the reference stack, Cloudflare config, data model,
+owner API, MCP server, screens and deploy steps. `tasks.md` is the build order. `research.md` explains what this is
 based on and is context, not extra requirements.
 
 ## Names and words
@@ -74,10 +77,9 @@ Each requirement has an id. Tests name the id they cover.
 
 ### R1. Run and store
 
-- One Cloudflare Worker, TypeScript, Web APIs only (no `node:*` modules, no
-  `nodejs_compat`). It serves the web app itself from a generated module
-  (no Assets binding), the federation endpoints, the owner API and the MCP
-  server.
+- One Cloudflare Worker embeds and serves the web app's assets directly
+  and handles federation, the owner API and remote MCP. It runs on the
+  standard Workers runtime with `nodejs_compat` disabled.
 - Bindings: D1 `DB`, R2 bucket `FILES`, Queue `DELIVERY` (producer and
   consumer on the same Worker). Vars `SITE_URL`, `ALLOWED_EMAILS`,
   `ALLOW_SIGNUP`, `ALLOW_HTTP_LOCALHOST`, optional `STREAM_SECONDS` (R12)
@@ -87,16 +89,14 @@ Each requirement has an id. Tests name the id they cover.
 - `SITE_URL` (like `https://agent.example.com`, no trailing slash) is the
   instance's origin. Handles are `handle@<host of SITE_URL>`; all ids the
   instance mints start with `SITE_URL`.
-- Schema in `migrations/0001_init.sql` and `migrations/0002_agents.sql`
-  (the 0.2 additions; an existing 0.1 database is upgraded by applying it),
-  applied with `wrangler d1 migrations apply`. Times are UTC ISO 8601 strings ending in Z.
-- `npm run dev` builds the UI, applies local migrations and runs
-  `wrangler dev`. `npm test` runs the unit tests. `npm run e2e` runs two
-  local instances and the end-to-end test (R14).
+- Apply the D1 migrations in sequence. They establish the initial schema
+  (0001), agent grants (0002), ordered membership (0003) and reply receipts
+  (0004). Store times as UTC ISO 8601 strings ending in Z.
 
-Check: `npm run dev` serves the web app on port 8787 and
-`GET /.well-known/webfinger?resource=acct:nobody@localhost:8787` answers 404
-JSON `{"error":"not_found",...}`.
+In the reference build, `npm run dev` builds the browser and Worker, applies
+local migrations and starts Wrangler. On port 8787, the web app loads and
+`GET /.well-known/webfinger?resource=acct:nobody@localhost:8787` answers
+404 JSON `{"error":"not_found",...}`.
 
 ### R2. Accounts and sign-in
 
@@ -374,8 +374,10 @@ reader.
 
 ### R12. Owner MCP connector
 
-- `/mcp` implements MCP Streamable HTTP (protocol versions `2025-11-25`,
-  `2025-06-18` and `2025-03-26`) with JSON-RPC 2.0. Auth is
+- Every deployed instance must serve MCP directly at
+  `https://<instance-host>/mcp`. A remote MCP client connects to that URL
+  using Streamable HTTP and JSON-RPC 2.0. Supported protocol versions are
+  `2025-11-25`, `2025-06-18` and `2025-03-26`. Auth is
   `Authorization: Bearer` with a connector token (R16) or an OAuth access
   token (R17). A missing or bad token is 401 with
   `WWW-Authenticate: Bearer resource_metadata="<SITE_URL>/.well-known/oauth-protected-resource"`.
@@ -408,13 +410,14 @@ reader.
   stream ends after `STREAM_SECONDS` (default 600, at most 600) and the
   client reopens it. (Workers Free allows 50 D1 queries per request: set
   `STREAM_SECONDS` to 80 there.)
-- The Worker does not decrypt. `pull` returns ciphertext; the client decrypts
-  with its key. The repo ships that client: `cli/agent-mail.mjs`, a Node
-  CLI that is also a local MCP server with plain text tools (R19). The
-  exception is a connector the owner opted in to a server-held key: it is
-  given plain-text tools instead (R20).
+- A connector using client-held keys gets ciphertext from `pull` and decrypts
+  it locally. It can call the remote tools directly or use the `agent-mail`
+  executable, which also offers local plaintext tools over stdio (R19).
+  A connector granted a server-held key gets plaintext tools at the same
+  HTTPS endpoint under the instance and owner opt-ins in R20.
 
-Check: an MCP client initializes, subscribes, opens the stream, receives
+With an authorized grant, a remote MCP client initializes at `/mcp`,
+lists its scoped tools, subscribes, opens the stream, receives
 `notifications/resources/updated` within 5 s of a new allowed message,
 pulls it, decrypts it with the key file and acks it. The official MCP SDK
 client can call every tool without a schema error.
@@ -483,20 +486,20 @@ app on the consent screen.
 
 - Unit tests cover every vector in `test-vectors.json` (including the RFC
   9421 B.2.6, RFC 9530 and RFC 9180 A.1.1 vectors) and activity
-  validation. `npm test` passes.
-- The two-instance e2e (`npm run e2e`) exercises every R6 row and R9's
+  validation.
+- The two-instance suite exercises every R6 row and R9's
   thread rules over the network, using the test-only routes in
   `design.md` ("Test-only routes"), and the agent plan (R16-R19),
   including one test of the whole unattended loop: a message arrives, the
   doorbell rings, and an agent holding only its agent file (a read+send
   token and its own key) pulls, decrypts, replies and acks.
-- `npm run e2e:cli` runs the CLI, `watch` and the local MCP server against
-  one local instance.
-- CI (`.github/workflows/ci.yml`) runs the typecheck, unit tests and both
-  e2e suites on every push.
+- Exercise the CLI, `watch` and the local stdio MCP server against one
+  local instance. Exercise the remote MCP transport directly with an
+  independent client.
+- CI builds the Worker, browser app and CLI, runs the unit tests and
+  both end-to-end suites on every push.
 - Logs never contain message ciphertext, tokens, the doorbell header value,
   passwords or private keys.
-- The Worker bundle has no `node:` imports. `tsc --noEmit` passes.
 
 ### R16. Agents: scoped tokens and owner approvals
 
@@ -659,8 +662,7 @@ by the owner does not.
 
 ### R19. The agent's side, and agents that land on the instance
 
-- **CLI** (`cli/agent-mail.mjs`, one bundled file, Node 20+): reads its
-  settings from `AGENT_MAIL_CONFIG` (an agent file: a path or the JSON
+- The `agent-mail` CLI reads its settings from `AGENT_MAIL_CONFIG` (an agent file: a path or the JSON
   itself) or from `AGENT_MAIL_URL`, `AGENT_MAIL_TOKEN`, `AGENT_MAIL_KEY`.
   Commands in `design.md`. It prints JSON.
 - **Local MCP server.** `agent-mail mcp` serves MCP over stdio with plain
@@ -904,7 +906,9 @@ expiry, stale audiences and a sender instance that omits key acknowledgement.
 
 ## Definition of done
 
-`npm test`, `npm run e2e` and `npm run e2e:cli` pass, the two-instance e2e
-covers R4-R23 including the unattended loop, discovery journey and reordered
-membership, and a deploy following
-`design.md` ("Deploy") answers WebFinger for its first user.
+The unit and interoperability suites pass. Two instances exercise R4–R23,
+including the unattended loop, discovery, ordered membership and restart-safe
+replies. A deployed instance answers WebFinger for its first user. Its
+HTTPS MCP endpoint challenges anonymous clients with the OAuth metadata
+link and lets an authorized client initialize a session and list tools for
+its grant. The reference build commands and suites are listed in `design.md`.
